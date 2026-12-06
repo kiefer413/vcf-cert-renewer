@@ -584,3 +584,18 @@ def test_explicit_generate_csr_keeps_external_automation_available(monkeypatch, 
                      str(tmp_path)]) == 0
     capsys.readouterr()
     client.create_csr.assert_called_once_with(target)
+
+
+def test_invalid_fresh_fleet_csr_is_not_repolled(workflow):
+    from vcf_cert_renewer.client import CsrIdentityError
+    from vcf_cert_renewer.monitoring import _failure
+
+    settings, client, mocks = workflow
+    client.fetch_csr.side_effect = [CsrNotFoundError("CSR_NOT_RETURNED"),
+                                    CsrIdentityError("CSR_SAN_MISMATCH")]
+    with pytest.raises(RenewalExecutionError) as caught:
+        renewer.execute_renewal(client, settings, "vcfa.example.com", certificate=record())
+    assert client.fetch_csr.call_count == 2
+    client.create_csr.assert_called_once()
+    assert _failure(caught.value) == ("VCF-3100", {
+        "error_code": "CSR_SAN_MISMATCH", "stage": "Fleet CSR fetch and identity validation"})

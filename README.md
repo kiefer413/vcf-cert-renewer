@@ -2,7 +2,7 @@
 
 ## Docker / Podman and Kubernetes
 
-Use `ghcr.io/kiefer413/vcf-cert-renewer:1.5.1` (amd64/arm64). Python, dependencies
+Use `ghcr.io/kiefer413/vcf-cert-renewer:1.5.2` (amd64/arm64). Python, dependencies
 and lego are included. See the **[container deployment guide](CONTAINER_DEPLOYMENT.md)**
 for Docker/Podman/Compose installation and the official
 [Kubernetes CronJob](deploy/kubernetes/cronjob.yaml), including plan-first setup

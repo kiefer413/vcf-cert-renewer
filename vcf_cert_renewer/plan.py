@@ -10,7 +10,7 @@ import requests
 
 from .certificates import resolve_fleet_certificate, is_automation_external_tls
 from .config import Settings
-from .client import CsrNotFoundError
+from .client import CsrNotFoundError, CsrIdentityError
 from .importer import list_imported_certificates
 from .replacer import inspect_https_certificate
 from .sddc_client import SddcApiClient
@@ -191,7 +191,7 @@ def build_plan(client: Any, settings: Settings, fqdn: str, *, page_size: int = 5
                              component=str(active.get("vcfComponent") or "")
                              if is_automation_external_tls(active) else None)
             csr_exists = True
-        except CsrNotFoundError:
+        except (CsrNotFoundError, CsrIdentityError):
             csr_exists = False
         except (requests.RequestException, OSError):
             csr_exists = False

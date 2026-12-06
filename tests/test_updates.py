@@ -111,6 +111,7 @@ def test_304(monkeypatch):
 
 
 def test_interval_dedup_outage_recovery_and_upgrade(tmp_path, monkeypatch):
+    monkeypatch.setattr(updates, "__version__", "1.5.1")
     events = Mock()
     def parsed(tag):
         return updates._release(release(tag), False)
@@ -137,6 +138,7 @@ def test_interval_dedup_outage_recovery_and_upgrade(tmp_path, monkeypatch):
 
 
 def test_manual_status_and_invalid_optional_configuration(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(updates, "__version__", "1.5.1")
     settings = SimpleNamespace(output_dir=tmp_path, renew_before_days=30)
     monkeypatch.setattr(cli.Settings, "load", lambda **_: settings)
     monkeypatch.setattr(monitoring, "scheduled", Mock(return_value=0))

@@ -6,7 +6,7 @@ access. You do not install Python or lego on the Docker host or Kubernetes nodes
 The same GHCR image runs on amd64 and arm64, including directly in Kubernetes.
 There is no Kubernetes-specific build.
 
-This guide targets v1.5.1. The image defaults to `DNS_PROVIDER=dnsupdate` for bundled lego 5.4.1. Update older environment files or ConfigMaps that explicitly set `rfc2136`. The signer checks the selected provider with local lego help before invoking ACME.
+This guide targets v1.5.2. The image defaults to `DNS_PROVIDER=dnsupdate` for bundled lego 5.4.1. Update older environment files or ConfigMaps that explicitly set `rfc2136`. The signer checks the selected provider with local lego help before invoking ACME.
 
 The program is a batch workflow: start, inspect certificates, renew those that are
 due, verify, then exit. Use a **CronJob**, not a continuously running Deployment.
@@ -40,7 +40,7 @@ Keep `OUTPUT_DIR=/data`. Preserve TLS verification and configure CSR subject fie
 as needed (see [configuration](.env.example)).
 
 ```sh
-docker pull ghcr.io/kiefer413/vcf-cert-renewer:1.5.1
+docker pull ghcr.io/kiefer413/vcf-cert-renewer:1.5.2
 docker volume create vcf-renewer-data
 ```
 
@@ -75,7 +75,7 @@ docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges \
   --env-file ./container.env \
   --mount type=bind,src="$(pwd)/secrets",dst=/run/secrets,readonly \
   --mount type=volume,src=vcf-renewer-data,dst=/data \
-  ghcr.io/kiefer413/vcf-cert-renewer:1.5.1 plan --all
+  ghcr.io/kiefer413/vcf-cert-renewer:1.5.2 plan --all
 ```
 
 Review target scope before making changes. Set `ACME_MODE=production` and configure
@@ -85,7 +85,7 @@ checking discovery and health. Add only approved roles before running
 permissions in an isolated environment before enabling unattended renewal.
 
 For an offline installation check, use `docker run --rm --network none
- ghcr.io/kiefer413/vcf-cert-renewer:1.5.1 --version` as one command.
+ ghcr.io/kiefer413/vcf-cert-renewer:1.5.2 --version` as one command.
 
 ### Podman and Compose
 
