@@ -7,7 +7,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-from vcf_cert_renewer.client import AmbiguousCsrError, CsrNotFoundError, VcfApiClient
+from vcf_cert_renewer.client import AmbiguousCsrError, CsrIdentityError, CsrNotFoundError, VcfApiClient
 
 
 def csr_pem(host="vcfa.example.com"):
@@ -54,7 +54,7 @@ def test_mismatched_endpoint_or_resource_is_not_reused():
         {"commonName": "vcfa.example.com", "csr": csr_pem()},
     ]
     for candidate in entries:
-        with pytest.raises(CsrNotFoundError):
+        with pytest.raises(CsrIdentityError):
             client_with([candidate]).fetch_csr(
                 "resource-1", "vcfa.example.com", expected_fqdn="vcfa.example.com",
                 strict_dns_san=True, appliance="VCF_AUTOMATION", component="ARIA")
@@ -123,6 +123,7 @@ def test_completed_renewal_resource_rotation_ignores_retained_csr_and_batch_reco
     keys = {}
     imported = []
     posts = {"csr": 0, "import": 0, "replace": 0}
+    delayed = set()
     client = VcfApiClient("https://fleet.example.test", "fixture-token")
 
     def response(payload):
@@ -135,6 +136,9 @@ def test_completed_renewal_resource_rotation_ignores_retained_csr_and_batch_reco
         if path.endswith("/certificates/query"):
             return response({"vcfCertificateModels": [active["record"]]})
         if path.endswith("/certificate-management/csrs") and method == "GET":
+            if posts["csr"] and posts["csr"] not in delayed:
+                delayed.add(posts["csr"])
+                return response({"certificateSignatureInfo": []})
             # Deliberately ignore certificateId to model retained Fleet history.
             return response({"certificateSignatureInfo": list(csr_history)})
         if path.endswith("/certificate-management/csrs") and method == "POST":
@@ -231,3 +235,51 @@ def test_completed_renewal_resource_rotation_ignores_retained_csr_and_batch_reco
     assert posts == {"csr": 2, "import": 2, "replace": 2}
     assert csr_history[-1]["certificateId"] == "resource-after-replacement-1"
     assert active["record"]["certificateResourceKey"] == "resource-after-replacement-2"
+
+
+def test_fleet_native_hostname_and_compact_pem():
+    record = entry(appliance="ARIA_AUTOMATION")
+    record["applianceHostname"] = record.pop("applianceFqdn")
+    record["csr"] = " ".join(record["csr"].splitlines())
+    record["certificateType"] = "TLS_CERT"
+    client = client_with([record])
+    csr = client.fetch_csr("resource-1", "vcfa.example.com",
+                           expected_fqdn="vcfa.example.com", appliance="VCF_AUTOMATION",
+                           strict_dns_san=True)
+    assert x509.load_pem_x509_csr(csr.encode()).is_signature_valid
+
+
+def test_fleet_operations_native_identity():
+    host = "ops.example.com"
+    record = entry(appliance="ARIA_OPERATION", fqdn=host, common_name=host)
+    record["applianceHostname"] = record.pop("applianceFqdn")
+    assert client_with([record]).fetch_csr(
+        "resource-1", host, expected_fqdn=host, appliance="VCF_OPERATIONS") == record["csr"]
+
+
+@pytest.mark.parametrize("overrides,code", [
+    ({"applianceHostname": "foreign.example.com"}, "CSR_ENDPOINT_CONFLICT"),
+    ({"resourceId": "foreign"}, "CSR_RESOURCE_ID_MISMATCH"),
+    ({"applianceType": "ARIA_OPERATION"}, "CSR_APPLIANCE_TYPE_MISMATCH"),
+    ({"commonName": "foreign.example.com"}, "CSR_CN_MISMATCH"),
+    ({"csr": "invalid"}, "CSR_ENCODING_OR_SIGNATURE_INVALID"),
+])
+def test_native_rejections_are_classified(overrides, code):
+    record = entry()
+    record.update(overrides)
+    with pytest.raises(CsrIdentityError, match=code):
+        client_with([record]).fetch_csr("resource-1", "vcfa.example.com",
+            expected_fqdn="vcfa.example.com", appliance="VCF_AUTOMATION")
+
+
+def test_signature_validation_rejects_tampered_csr():
+    import base64
+
+    record = entry()
+    lines = record["csr"].splitlines()
+    der = bytearray(base64.b64decode("".join(lines[1:-1])))
+    der[-1] ^= 1
+    record["csr"] = f"{lines[0]} {base64.b64encode(der).decode()} {lines[-1]}"
+    with pytest.raises(CsrIdentityError, match="CSR_ENCODING_OR_SIGNATURE_INVALID"):
+        client_with([record]).fetch_csr("resource-1", "vcfa.example.com",
+            expected_fqdn="vcfa.example.com", appliance="VCF_AUTOMATION")

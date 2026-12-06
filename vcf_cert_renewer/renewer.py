@@ -7,7 +7,7 @@ import time
 from typing import Any, Callable
 
 from .certificates import is_automation_external_tls, resolve_fleet_certificate
-from .client import (CsrNotFoundError, VcfApiClient, WorkflowFailedError)
+from .client import (CsrNotFoundError, HistoricalCsrError, VcfApiClient, WorkflowFailedError)
 from .config import Settings
 from .diagnostics import attach_diagnostic, safe_exception_message
 from .fullchain import build_vcf_fullchain, predictable_fullchain_path
@@ -300,15 +300,16 @@ def execute_renewal(client: VcfApiClient, settings: Settings, fqdn: str, *,
         appliance = str(active.get("appliance") or "")
         csr = None
         reused_csr = False
-        if automation:
+        strict = automation or operation is not None
+        csr_identity = dict(expected_fqdn=fqdn if strict else None, strict_dns_san=strict,
+                            appliance=appliance if strict else None,
+                            component=(str(active.get("vcfComponent") or "") or None) if strict else None)
+        if strict:
             phase = "matching Fleet CSR lookup"
             try:
-                csr = client.fetch_csr(certificate_id, str(common_name),
-                                       expected_fqdn=fqdn, strict_dns_san=True,
-                                       appliance=appliance,
-                                       component=str(active.get("vcfComponent") or "") or None)
+                csr = client.fetch_csr(certificate_id, str(common_name), **csr_identity)
                 reused_csr = True
-            except CsrNotFoundError:
+            except (CsrNotFoundError, HistoricalCsrError):
                 pass
 
         if csr is None:
@@ -324,12 +325,17 @@ def execute_renewal(client: VcfApiClient, settings: Settings, fqdn: str, *,
                                     poll_timeout=poll_timeout)
             completed_mutations[-1] = "Fleet CSR generated"
             phase = "Fleet CSR fetch and identity validation"
-            csr = client.fetch_csr(certificate_id, str(common_name),
-                                   expected_fqdn=fqdn if automation else None,
-                                   strict_dns_san=automation,
-                                   appliance=appliance if automation else None,
-                                   component=(str(active.get("vcfComponent") or "") or None)
-                                   if automation else None)
+            deadline = time.monotonic() + min(15, poll_timeout)
+            for attempt in range(5):
+                try:
+                    csr = client.fetch_csr(certificate_id, str(common_name), **csr_identity)
+                    break
+                except CsrNotFoundError:
+                    remaining = deadline - time.monotonic()
+                    if attempt == 4 or remaining <= 0:
+                        raise CsrNotFoundError("CSR_NOT_YET_AVAILABLE") from None
+                    time.sleep(min(max(poll_interval, 0), remaining))
+
 
         settings.output_dir.mkdir(parents=True, exist_ok=True)
         csr_path = settings.output_dir / f"{fqdn.rstrip('.').lower()}.csr.pem"

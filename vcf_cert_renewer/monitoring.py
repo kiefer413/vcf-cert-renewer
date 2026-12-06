@@ -192,6 +192,14 @@ def _failure(exc):
     diagnostic = getattr(root, "renewal_diagnostic", None) or {}
     stage = stage or diagnostic.get("stage") or diagnostic.get("operation")
     code = type(root).__name__
+    from .client import AmbiguousCsrError, CsrIdentityError, CsrNotFoundError
+    if isinstance(root, (AmbiguousCsrError, CsrIdentityError, CsrNotFoundError)):
+        candidate = str(root)
+        if candidate in {"CSR_NOT_RETURNED", "CSR_NOT_YET_AVAILABLE", "CSR_RESOURCE_ID_MISMATCH",
+                         "CSR_APPLIANCE_TYPE_MISMATCH", "CSR_ENDPOINT_MISSING", "CSR_ENDPOINT_CONFLICT",
+                         "CSR_ENDPOINT_MISMATCH", "CSR_CN_MISMATCH", "CSR_SAN_MISMATCH",
+                         "CSR_ENCODING_OR_SIGNATURE_INVALID", "CSR_MULTIPLE_MATCHES"}:
+            code = candidate
     if isinstance(root, (InstallError, Stop)):
         candidate = str(root) if isinstance(root, InstallError) else root.reason
         if candidate in {"ACTIVE_TASK", "CSR_IDENTITY_MISMATCH", "ISSUED_PUBLIC_KEY_MISMATCH",

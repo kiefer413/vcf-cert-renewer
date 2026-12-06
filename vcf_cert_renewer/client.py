@@ -7,6 +7,7 @@ from typing import Any, Callable
 
 import requests
 from cryptography import x509
+from cryptography.exceptions import UnsupportedAlgorithm
 
 
 class CsrNotFoundError(ValueError):
@@ -19,6 +20,10 @@ class AmbiguousCsrError(ValueError):
 
 class CsrIdentityError(ValueError):
     """A Fleet CSR does not match the requested endpoint/resource identity."""
+
+
+class HistoricalCsrError(CsrIdentityError):
+    """The record has the right endpoint and type but belongs to an old resource."""
 
 
 class WorkflowFailedError(RuntimeError):
@@ -195,7 +200,7 @@ class VcfApiClient:
         end = "-----END CERTIFICATE REQUEST-----"
         start = csr.find(begin)
         finish = csr.find(end, start + len(begin))
-        if start < 0 or finish < 0:
+        if start < 0 or finish < 0 or csr[:start].strip() or csr[finish + len(end):].strip():
             raise ValueError("CSR fetch response did not contain PEM data")
         body = "".join(csr[start + len(begin):finish].split())
         if not body:
@@ -204,59 +209,63 @@ class VcfApiClient:
         return "\n".join([begin, *lines, end, ""])
 
     @staticmethod
-    def _automation_csr_identity_matches(record: dict[str, Any], certificate_id: str,
-                                         expected_fqdn: str, appliance: str,
-                                         component: str | None) -> bool:
-        """Require observed resource and endpoint identity before reusing VCFA CSR."""
-        resource_ids = [record.get(name) for name in
-                        ("certificateId", "certificateResourceKey", "resourceId")
-                        if record.get(name) not in (None, "")]
-        if not resource_ids or any(not isinstance(value, str) or value != certificate_id
-                                   for value in resource_ids):
-            return False
+    def _fleet_csr(record, certificate_id, common_name, fqdn, appliance, component):
+        def values(*names):
+            return [record[name] for name in names if record.get(name) not in (None, "")]
 
-        appliance_values = [record.get(name) for name in
-                            ("appliance", "applianceType", "applianceName")
-                            if record.get(name) not in (None, "")]
-        if not appliance_values:
-            return False
-        accepted_appliances = {"VCF_AUTOMATION", "ARIA_AUTOMATION"}
-        expected_appliance = appliance.upper()
-        for value in appliance_values:
-            candidate = str(value).upper()
-            if (candidate != expected_appliance and
-                    not (candidate in accepted_appliances and
-                         expected_appliance in accepted_appliances)):
-                return False
+        def dns(value):
+            return value.rstrip(".").casefold() if isinstance(value, str) else None
 
-        endpoint_values = [record.get(name) for name in
-                           ("applianceFqdn", "endpointFqdn")
-                           if record.get(name) not in (None, "")]
-        if not endpoint_values:
-            return False
-        wanted = expected_fqdn.rstrip(".").casefold()
-        if any(str(value).rstrip(".").casefold() != wanted for value in endpoint_values):
-            return False
+        def appliance_key(value):
+            aliases = {"VCF_AUTOMATION": "ARIA_AUTOMATION",
+                       "VCF_OPERATIONS": "ARIA_OPERATION", "ARIA_OPERATIONS": "ARIA_OPERATION"}
+            normalized = value.upper() if isinstance(value, str) else None
+            return aliases.get(normalized, normalized)
 
-        if component:
-            component_values = [record.get(name) for name in
-                                ("vcfComponent", "componentType", "component")
-                                if record.get(name) not in (None, "")]
-            if any(str(value).casefold() != component.casefold()
-                   for value in component_values):
-                return False
-        return True
+        expected = dns(fqdn)
+        resource = values("certificateId", "certificateResourceKey", "resourceId")
+        if not resource or any(not isinstance(item, str) for item in resource) or len(set(resource)) != 1:
+            raise CsrIdentityError("CSR_RESOURCE_ID_MISMATCH")
+        endpoints = values("applianceFqdn", "endpointFqdn", "applianceHostname")
+        if not endpoints:
+            raise CsrIdentityError("CSR_ENDPOINT_MISSING")
+        endpoints = {dns(item) for item in endpoints}
+        if len(endpoints) != 1:
+            raise CsrIdentityError("CSR_ENDPOINT_CONFLICT")
+        if endpoints != {expected}:
+            raise CsrIdentityError("CSR_ENDPOINT_MISMATCH")
+        kinds = values("appliance", "applianceType", "applianceName")
+        if (not kinds or any(appliance_key(item) != appliance_key(appliance) for item in kinds)
+                or component and any(not isinstance(item, str) or item.casefold() != component.casefold()
+                                     for item in values("vcfComponent", "componentType", "component"))
+                or any(item != "TLS_CERT" for item in values("certificateType"))):
+            raise CsrIdentityError("CSR_APPLIANCE_TYPE_MISMATCH")
+        if dns(record.get("commonName")) != dns(common_name):
+            raise CsrIdentityError("CSR_CN_MISMATCH")
+        if resource[0] != certificate_id:
+            raise HistoricalCsrError("CSR_RESOURCE_ID_MISMATCH")
 
-    @staticmethod
-    def _csr_has_dns_san(csr: str, expected_fqdn: str) -> bool:
+        pem = VcfApiClient._csr_from(record)
         try:
-            parsed = x509.load_pem_x509_csr(csr.encode("ascii"))
-            names = parsed.extensions.get_extension_for_class(
-                x509.SubjectAlternativeName).value.get_values_for_type(x509.DNSName)
-        except (x509.ExtensionNotFound, ValueError, UnicodeError):
-            return False
-        wanted = expected_fqdn.rstrip(".").casefold()
-        return wanted in {name.rstrip(".").casefold() for name in names}
+            if not pem:
+                raise ValueError
+            normalized = VcfApiClient._normalize_csr_pem(pem)
+            csr = x509.load_pem_x509_csr(normalized.encode("ascii"))
+            if not csr.is_signature_valid:
+                raise ValueError
+        except (ValueError, UnicodeError, UnsupportedAlgorithm):
+            raise CsrIdentityError("CSR_ENCODING_OR_SIGNATURE_INVALID") from None
+        names = csr.subject.get_attributes_for_oid(x509.NameOID.COMMON_NAME)
+        if [dns(name.value) for name in names] != [dns(common_name)]:
+            raise CsrIdentityError("CSR_CN_MISMATCH")
+        try:
+            sans = csr.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+        except x509.ExtensionNotFound:
+            raise CsrIdentityError("CSR_SAN_MISMATCH") from None
+        if not all(isinstance(san, x509.DNSName) for san in sans) or expected not in {
+                dns(name.value) for name in sans}:
+            raise CsrIdentityError("CSR_SAN_MISMATCH")
+        return normalized
 
     def fetch_csr(self, certificate_id: str, common_name: str, *,
                   expected_fqdn: str | None = None,
@@ -277,40 +286,28 @@ class VcfApiClient:
         if not isinstance(payload, dict):
             raise ValueError("CSR fetch response was not a JSON object")
         records = payload.get("certificateSignatureInfo")
-        if not isinstance(records, list):
+        if not isinstance(records, list) or not all(isinstance(item, dict) for item in records):
             raise ValueError("CSR fetch response did not contain certificateSignatureInfo")
         usable = [item for item in records if isinstance(item, dict)]
         if not usable:
-            raise CsrNotFoundError(f"No generated CSR found for certificate resource {certificate_id}")
+            raise CsrNotFoundError("CSR_NOT_RETURNED")
         matching = [item for item in usable if
                     str(item.get("commonName", "")).rstrip(".").casefold()
                     == common_name.rstrip(".").casefold()]
         if appliance and expected_fqdn:
-            # CSR history is not authoritative merely because the server accepted
-            # a certificateId filter. Only current resource identity plus the
-            # expected appliance/endpoint and SAN can make an entry reusable.
-            reusable: list[tuple[dict[str, Any], str]] = []
-            for item in matching:
-                if not self._automation_csr_identity_matches(
-                        item, certificate_id, expected_fqdn, appliance, component):
-                    continue
-                item_csr = self._csr_from(item)
-                if not item_csr:
-                    continue
+            reusable = []
+            rejected = []
+            for item in usable:
                 try:
-                    normalized_item_csr = self._normalize_csr_pem(item_csr)
-                except ValueError:
-                    continue
-                if not self._csr_has_dns_san(normalized_item_csr, expected_fqdn):
-                    continue
-                reusable.append((item, normalized_item_csr))
-            if not reusable:
-                raise CsrNotFoundError(
-                    f"No reusable CSR found for current Automation resource {certificate_id}")
+                    reusable.append(self._fleet_csr(item, certificate_id, common_name,
+                                                    expected_fqdn, appliance, component))
+                except CsrIdentityError as exc:
+                    rejected.append(exc)
             if len(reusable) > 1:
-                raise AmbiguousCsrError(
-                    f"Found multiple reusable CSRs for Automation resource {certificate_id}")
-            return reusable[0][1]
+                raise AmbiguousCsrError("CSR_MULTIPLE_MATCHES")
+            if reusable:
+                return reusable[0]
+            raise next((exc for exc in rejected if not isinstance(exc, HistoricalCsrError)), rejected[0])
 
         if len(matching) > 1:
             raise AmbiguousCsrError(f"Found multiple generated CSRs for certificate resource {certificate_id}")

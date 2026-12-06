@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.5.2
+
+- Fix native Fleet CSR identity parsing and reuse.
+- Distinguish invalid identity from delayed CSR availability.
+
 ## v1.5.1
 
 - Add advisory GitHub release checks, deduplicated structured events, cached status and `check-update`.

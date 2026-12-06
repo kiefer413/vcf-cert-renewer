@@ -5,7 +5,7 @@ import sys
 import time
 from uuid import uuid4
 
-IMAGE = sys.argv[1] if len(sys.argv) > 1 else "vcf-cert-renewer:1.5.1"
+IMAGE = sys.argv[1] if len(sys.argv) > 1 else "vcf-cert-renewer:1.5.2"
 TARGET = "nsx.example.com"
 CERT_ID = "43b7b14d-f816-48dc-a558-11504f851eae"
 FIXTURE = r"""
@@ -47,7 +47,7 @@ else:
     assert state["certificate_id"] == cert_id and state["state"] == "SUBMITTING"
     assert (root / ".scheduler/state.json").is_file()
     update_state = json.loads((root / ".software-update/state.json").read_text())
-    assert update_state["last_notified_version"] == "1.5.2"
+    assert update_state["last_notified_version"] == "1.5.3"
 
 def discovery(name):
     assert name == target
@@ -61,7 +61,7 @@ def reject_mutation(*args, **kwargs):
     raise AssertionError("Unexpected mutation or issuance attempt")
 def mock_latest(*args):
     assert mode == "fresh", "Persisted interval should suppress the second request"
-    return {"latest_version": "1.5.2", "release_url": updates.WEB + "v1.5.2",
+    return {"latest_version": "1.5.3", "release_url": updates.WEB + "v1.5.3",
             "published_at": "2026-01-01T00:00:00+00:00"}, '"fixture"'
 with patch.object(updates, "_bounded_fetch", side_effect=mock_latest), \
      patch.object(scoped, "_live", return_value=live), \
@@ -104,7 +104,7 @@ def start(name, volume, mode):
 
 def events(name):
     records = [json.loads(line) for line in docker("logs", name).splitlines() if line.startswith("{")]
-    assert any(r["event_id"] == "VCF-1000" and r["application_version"] == "1.5.1" for r in records)
+    assert any(r["event_id"] == "VCF-1000" and r["application_version"] == "1.5.2" for r in records)
     return records
 
 
