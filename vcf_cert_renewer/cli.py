@@ -118,6 +118,21 @@ def _parser() -> argparse.ArgumentParser:
     install.add_argument("--accept-unverified-rollback", action="store_true",
                          help="acknowledge unverified old-certificate recovery for --apply")
 
+    from .trust import SOURCES
+    trust_parser = sub.add_parser("trust", help="audit trusted certificates and dependencies")
+    operations = trust_parser.add_subparsers(dest="operation", required=True)
+    for operation in ("list", "audit", "sync", "cleanup"):
+        command = operations.add_parser(operation)
+        command.add_argument("--json", action="store_true")
+        command.add_argument("--component", choices=SOURCES)
+        if operation == "list":
+            selection = command.add_mutually_exclusive_group()
+            selection.add_argument("--all", action="store_true")
+            selection.add_argument("--expired", action="store_true")
+        if operation in ("sync", "cleanup"):
+            mode = command.add_mutually_exclusive_group(required=True)
+            mode.add_argument("--dry-run", action="store_true")
+            mode.add_argument("--apply", action="store_true")
     sub.add_parser("scheduled", help="run one explicitly configured renewal check")
     sub.add_parser("scheduler", help="run the persistent container scheduler")
     health = sub.add_parser("status", help="read persisted scheduler and certificate health")
@@ -385,6 +400,9 @@ def main(argv: list[str] | None = None) -> int:
         settings = Settings.load(
             config_path=args.config, secrets_path=args.secrets_file,
             overrides={"RENEW_BEFORE_DAYS": args.renew_before_days})
+        if args.command == "trust":
+            from .trust import cli
+            return cli(args, settings, os.environ)
         if args.command == "check-update":
             events = monitoring.Events(os.environ, stream=sys.stderr if args.json else None)
             try:

@@ -173,3 +173,7 @@ preserving the existing environment, ACME material, certificates, operation
 journals, health, notification history and logging settings. Docker operators
 should select an explicit version tag and follow the container upgrade procedure
 without deleting the data volume. Software updates always require an operator.
+
+## Optional trust audit
+
+See [trust inventory](trust.md). Status JSON includes trust counts and observation time. VCF-7100 through VCF-7107 respectively indicate expiry, suspected stale entries, registered fingerprint mismatch, synchronization needed, unresolved dependency, protected expired entry, incomplete audit and blocked apply. No successful mutation events are emitted.

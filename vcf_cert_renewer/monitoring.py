@@ -15,7 +15,7 @@ import subprocess
 from threading import Event, Thread
 from uuid import uuid4
 
-from . import __version__, updates
+from . import __version__, updates, trust
 from .config import ConfigurationError
 from .renewer import RenewalExecutionError
 from .scoped_renewal import ROLES, renew_scoped
@@ -23,6 +23,7 @@ from .sddc_install import InstallError, _load, _locked_state, _write
 from .task_guard import Stop
 
 CATALOG = {
+    **dict.fromkeys(trust.EVENTS.values(), "WARNING"),
     "VCF-1000": "INFO", "VCF-1010": "INFO", "VCF-1100": "INFO", "VCF-1110": "INFO", "VCF-1200": "INFO",
     "VCF-2000": "WARNING", "VCF-2100": "WARNING", "VCF-2200": "WARNING",
     "VCF-3000": "ERROR", "VCF-3100": "ERROR", "VCF-3200": "ERROR",
@@ -342,7 +343,8 @@ def scheduled(settings, events, environ, stop=None):
         _write(fd, state)
         events.emit("VCF-1000", operation_id=operation_id,
                     outcome="FAILED" if failures else "COMPLETE", failures=failures)
-        return int(bool(failures))
+    trust.scheduled(settings, environ, events)
+    return int(bool(failures))
 
 
 def _age(timestamp):
@@ -387,6 +389,7 @@ def status(settings, environ, timer=False):
     if state.get("failures") and not any("FAILED" in item or "UNRESOLVED" in item for item in issues):
         issues.append("SCHEDULER_FAILED")
     return {**state, "healthy": not issues, "issues": issues,
+            "trust": trust.summary(settings.output_dir),
             "software_update": updates.status(settings.output_dir, environ)}
 
 
