@@ -169,6 +169,7 @@ def audit(settings, env, component=None):
             errors[kind] = "TLS_UNVERIFIED"
     adapters = None
     collection = []
+    configurations = {}
     for source in ("operations", "nsx", "sddc"):
         if component and component != source:
             continue
@@ -193,6 +194,8 @@ def audit(settings, env, component=None):
                 instances = get(client, "/suite-api/api/adapters")["adapterInstancesInfoDto"]
                 adapters = len(instances)
                 for instance in instances:
+                    config = {k: instance.get(k) for k in ("resourceKey", "collectorId", "monitoringInterval", "id")}
+                    configurations[instance["id"]] = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
                     kind = instance["resourceKey"]["adapterKindKey"]
                     if kind in {"VCFAutomation", "VcfAdapter", "VMWARE", "NSXTAdapter"}:
                         ident = str(UUID(instance["id"]))
@@ -216,12 +219,31 @@ def audit(settings, env, component=None):
     classify(rows, live, datetime.now(timezone.utc), grace, protected)
     if component:
         rows = [r for r in rows if r["source"] == component]
-    return dict(certificates=rows, compute_managers=checks, errors=errors,
+    return dict(live=live, configurations=configurations, certificates=rows, compute_managers=checks, errors=errors,
                 adapter_count=adapters, collection=collection, mode="AUDIT_ONLY", proposed_deletions=[],
                 sync_blocked="NO_VERIFIED_RECOVERABLE_TRUST_UPDATE")
 
 
+def manager_action(manager):
+    if manager["comparison"] == "MISMATCH":
+        return "REVIEW_IN_PLACE_RESOLVE"
+    if (manager["comparison"] == "MATCH" and manager["registration"] == "REGISTERED"
+            and manager["connection"] == "UP"):
+        return "NO_CHANGE"
+    return "CHECK_REGISTRATION_AND_IDENTITY"
+
+
 def cli(args, settings, env):
+    if getattr(args, "fingerprint", None):
+        from .controlled import execute
+        try:
+            if args.component != "operations" or not args.recovery_pem:
+                raise ValueError
+            result = execute(args, settings, env)
+        except Exception:
+            result = {"state": "BLOCKED_OR_UNCERTAIN"}
+        print(json.dumps(result, sort_keys=True))
+        return int(args.apply or "plan" not in result)
     try:
         result = audit(settings, env, args.component)
     except Exception:
@@ -230,6 +252,9 @@ def cli(args, settings, env):
     if getattr(args, "expired", False):
         result["certificates"] = [r for r in result["certificates"] if r["expired"]]
     result["operation"] = args.operation
+    if args.operation == "sync":
+        for manager in result["compute_managers"]:
+            manager["action"] = manager_action(manager)
     blocked = getattr(args, "apply", False)
     if blocked:
         result["error"] = "APPLY_BLOCKED"

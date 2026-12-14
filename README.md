@@ -320,4 +320,4 @@ check or `status --all` for cached results. See [software update notifications](
 
 ## Certificate trust lifecycle
 
-Use [trust inventory and audit](docs/trust.md) on Linux or Docker to compare trusted certificates with live TLS and review blocked cleanup and synchronization plans. All appliance trust access is read-only.
+Use [trust inventory and audit](docs/trust.md) on Linux or Docker to compare trusted certificates with live TLS and review blocked cleanup and synchronization plans. A separate reviewed staging-leaf cleanup trial requires explicit approval.

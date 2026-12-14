@@ -75,7 +75,7 @@ def test_manager_machine_certificate(monkeypatch, comparison):
 @pytest.mark.parametrize("mode", ["--apply", "--dry-run"])
 def test_no_mutating_paths(operation, mode, monkeypatch, capsys):
     args = _parser().parse_args(["trust", operation, mode, "--json"])
-    monkeypatch.setattr(trust, "audit", lambda *args: dict(errors={}, proposed_deletions=[]))
+    monkeypatch.setattr(trust, "audit", lambda *args: dict(errors={}, compute_managers=[], proposed_deletions=[]))
     assert trust.cli(args, None, {}) == int(mode == "--apply")
     assert ("APPLY_BLOCKED" in capsys.readouterr().out) == (mode == "--apply")
 

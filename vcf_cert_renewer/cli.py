@@ -129,6 +129,12 @@ def _parser() -> argparse.ArgumentParser:
             selection = command.add_mutually_exclusive_group()
             selection.add_argument("--all", action="store_true")
             selection.add_argument("--expired", action="store_true")
+        if operation == "cleanup":
+            command.add_argument("--fingerprint")
+            command.add_argument("--recovery-pem", type=Path)
+            command.add_argument("--approved-plan")
+            command.add_argument("--reviewed-empty")
+            command.add_argument("--grace-exception")
         if operation in ("sync", "cleanup"):
             mode = command.add_mutually_exclusive_group(required=True)
             mode.add_argument("--dry-run", action="store_true")
