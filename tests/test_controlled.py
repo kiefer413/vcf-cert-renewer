@@ -86,3 +86,52 @@ def test_operations_preflight(status, monkeypatch):
     assert (result["read"] == "VERIFIED") == (status == 200)
     assert "secret" not in str(result)
     assert settings.api_token == "fleet-secret"
+
+
+def test_reference_persisted_and_never_resubmitted(tmp_path, monkeypatch):
+    fp = FP_TEST
+    settings = Settings.load(overrides={"OUTPUT_DIR": str(tmp_path), "VCF_BASE_URL": "https://ops.example"})
+    args = SimpleNamespace(fingerprint=fp, recovery_pem=tmp_path / "leaf.pem",
+                           approved_plan="plan", reviewed_empty=fp, grace_exception=None, apply=True)
+    args.recovery_pem.write_bytes(b"fixture")
+    client = Mock()
+    monkeypatch.setattr(controlled, "exchange_token", lambda s: "token")
+    monkeypatch.setattr(controlled, "VcfApiClient", lambda *a, **kw: client)
+    monkeypatch.setattr(controlled, "snapshot", lambda *a: ("plan", [fp], datetime.now(timezone.utc)))
+    row = dict(fingerprint=fp, dependencies=[])
+    monkeypatch.setattr(controlled, "audit", lambda *a: dict(errors={}, certificates=[row]))
+    client.session.delete.return_value = SimpleNamespace(status_code=403, headers={},
+        text="There are objects that trust this certificate: CERTIFICATE_AUTHORITY : secret")
+    result = controlled.execute(args, settings, {})
+    assert result["reference_types"] == ["CERTIFICATE_AUTHORITY"]
+    assert result["protected"] and result["dependency_evidence"] == "UNCHANGED"
+    assert "secret" not in str(controlled.read_prior(settings, fp))
+    assert not controlled.read_prior(settings, "b" * 64)
+    row["dependencies"].append("new")
+    for args.apply in (False, True):
+        assert controlled.execute(args, settings, {})["dependency_evidence"] == "CHANGED_REVIEW_REQUIRED"
+    client.session.delete.assert_called_once()
+
+
+def test_reference_labels_only():
+    prefix = "There are objects that trust this certificate: "
+    assert controlled.reference_types(prefix + "unknownsecret: data") == ["UNKNOWN"]
+    assert controlled.reference_types(prefix + "ADAPTER_INSTANCE : uuid, LDAP : name") == ["ADAPTER_INSTANCE", "LDAP"]
+    assert controlled.protection({"http_status": 403}, {}) == {}
+
+
+def test_resolve_verification(monkeypatch, capsys):
+    m = dict(manager_id="id", configuration_sha256="b"*64, live=FP_TEST, comparison="MISMATCH",
+             registration="REGISTERED", connection="DOWN")
+    digest = trust.resolve_digest(m)
+    args = SimpleNamespace(operation="sync", component="nsx", verify_resolve=digest, json=True)
+    monkeypatch.setattr(trust, "audit", lambda *a: dict(errors={}, compute_managers=[m]))
+    assert trust.cli(args, None, {}) == 1
+    assert "UNRESOLVED" in capsys.readouterr().out
+    m.update(comparison="MATCH", connection="UP")
+    assert trust.cli(args, None, {}) == 0
+    assert "VERIFIED" in capsys.readouterr().out
+    m.update(configuration_sha256="c"*64)
+    assert trust.cli(args, None, {}) == 1
+    assert "CONFIGURATION_CHANGED" in capsys.readouterr().out
+    assert trust.resolve_check([m, m], digest) == "INCOMPLETE"

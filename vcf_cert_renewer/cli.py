@@ -131,6 +131,8 @@ def _parser() -> argparse.ArgumentParser:
             selection = command.add_mutually_exclusive_group()
             selection.add_argument("--all", action="store_true")
             selection.add_argument("--expired", action="store_true")
+        if operation == "sync":
+            command.add_argument("--verify-resolve", help="compare a prior read-only NSX resolve_check digest")
         if operation == "cleanup":
             command.add_argument("--fingerprint")
             command.add_argument("--recovery-pem", type=Path)

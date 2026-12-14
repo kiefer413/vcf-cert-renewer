@@ -2,6 +2,8 @@
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
+import os
+import stat
 import re
 from urllib.parse import urlsplit
 
@@ -11,7 +13,7 @@ from cryptography.hazmat.primitives.serialization import Encoding
 from .auth import exchange_token
 from .client import VcfApiClient
 from .scoped_renewal import _fingerprint, _live, _dns_sans, ROLES
-from .sddc_install import _locked_state, _load, _write
+from .sddc_install import _check_private, _locked_state, _load, _write
 from .trust import audit, metadata, operations_settings
 
 PATH = "/suite-api/api/certificate"
@@ -64,6 +66,9 @@ def execute(args, settings, env):
     if not re.fullmatch("[0-9a-f]{64}", fp):
         raise ValueError("INVALID_FINGERPRINT")
     if not args.apply:
+        prior = read_prior(settings, fp)
+        if prior:
+            return reconcile(None, prior, settings, env)
         digest, _, deadline = snapshot(settings, env, fp, args.recovery_pem.read_bytes())
         return dict(state="REVIEW_REQUIRED", plan=digest, grace_until=deadline.isoformat(),
                     fingerprint=fp, dependencies="MANUAL_REVIEW_REQUIRED")
@@ -88,6 +93,9 @@ def execute(args, settings, env):
                                              allow_redirects=False)
             record["http_status"] = response.status_code
             record["decision"] = decision(response)
+            if record["decision"] == "CERTIFICATE_REFERENCED":
+                record["reference_types"] = reference_types(response.text)
+                record["dependency_digest"] = dependency_digest([], None)
             request_id = response.headers.get("X-Request-ID")
             if isinstance(request_id, str) and re.fullmatch(r"[a-zA-Z0-9_-]{8,64}", request_id):
                 record["request_id"] = request_id
@@ -95,6 +103,47 @@ def execute(args, settings, env):
             record["state"] = "UNKNOWN"
         _write(fd, record)
         return reconcile(fd, record, settings, env)
+
+
+REFERENCE_TYPES = {"ADAPTER_INSTANCE", "CERTIFICATE_AUTHORITY", "LDAP", "SMTP", "SSO",
+                   "VIDM", "VIDB", "VCOPS", "CSP", "REST", "MPB"}
+
+
+def reference_types(text):
+    tail = text.lower().partition("there are objects that trust this certificate")[2]
+    return sorted(REFERENCE_TYPES.intersection(re.findall(r"\b[A-Z_]+(?=\s*:)", tail.upper()))) or ["UNKNOWN"]
+
+
+def dependency_digest(dependencies, objects):
+    return sha256(json.dumps([sorted(dependencies), objects], sort_keys=True).encode()).hexdigest()
+
+
+def read_prior(settings, fp):
+    if not re.fullmatch("[0-9a-f]{64}", fp):
+        raise ValueError("INVALID_FINGERPRINT")
+    try:
+        fd = os.open(settings.output_dir / (".trust-delete-" + fp), os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return {}
+    try:
+        _check_private(fd, 0o700, stat.S_ISDIR)
+        record = _load(fd, lambda value: validate(value, fp), max_bytes=65536)
+        if record and record["host"] != settings.base_url:
+            raise ValueError("HOST_CHANGED")
+        return record
+    finally:
+        os.close(fd)
+
+
+def protection(record, row):
+    if record.get("http_status") != 403 or record.get("decision") != "CERTIFICATE_REFERENCED":
+        return {}
+    current = dependency_digest(row.get("dependencies", []), row.get("trusted_objects"))
+    previous = record.get("dependency_digest")
+    evidence = "UNKNOWN" if not previous else "UNCHANGED" if previous == current else "CHANGED_REVIEW_REQUIRED"
+    types = sorted(REFERENCE_TYPES.intersection(record.get("reference_types", []))) or ["UNKNOWN"]
+    return dict(reference_types=types, dependency_evidence=evidence, protected=True,
+                eligible=False, action="RETAIN", reason="CERTIFICATE_REFERENCED")
 
 
 def decision(response):
@@ -127,4 +176,8 @@ def reconcile(fd, record, settings, env):
     record.update(state=state, after=after)
     if fd is not None:
         _write(fd, record)
-    return {k: record.get(k) for k in ("state", "fingerprint", "http_status", "decision", "request_id")}
+    result = {k: record.get(k) for k in ("state", "fingerprint", "http_status", "decision", "request_id")}
+    if state == "REJECTED_INVENTORY_UNCHANGED":
+        row = next(r for r in data["certificates"] if r["fingerprint"] == record["fingerprint"])
+        result.update(protection(record, row))
+    return result

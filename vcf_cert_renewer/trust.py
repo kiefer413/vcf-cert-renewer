@@ -102,7 +102,11 @@ def nsx_entries(client, targets, live):
         comparison = "UNKNOWN"
         if registered and fp:
             comparison = "MATCH" if registered == fp else "MISMATCH"
-        checks.append(dict(manager_id=ident, registered=registered, live=fp, comparison=comparison,
+        # Compare visible configuration without exporting or hashing credential material.
+        fields = {k: v for k, v in manager.items() if not k.startswith("_") and k not in
+                  {"credential", "certificate", "thumbprint"}}
+        config_hash = hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+        checks.append(dict(manager_id=ident, configuration_sha256=config_hash, registered=registered, live=fp, comparison=comparison,
                            registration=state.get("registration_status"),
                            connection=state.get("connection_status")))
     return records, checks
@@ -158,7 +162,7 @@ def audit(settings, env, component=None):
     from .monitoring import policy
     targets, _ = policy(env)
     settings = replace(settings, verify_tls=True, nsx_verify_tls=True)
-    rows, checks, errors, live = [], [], [], {}
+    rows, checks, errors, live = [], [], {}, {}
     for kind, host in targets.items():
         try:
             info = metadata(_live(host))
@@ -224,6 +228,22 @@ def audit(settings, env, component=None):
                 sync_blocked="NO_VERIFIED_RECOVERABLE_TRUST_UPDATE")
 
 
+def resolve_check(managers, expected):
+    if len(managers) != 1 or not re.fullmatch("[0-9a-f]{64}", expected):
+        return "INCOMPLETE"
+    manager = managers[0]
+    if not re.fullmatch("[0-9a-f]{64}", manager.get("live") or ""):
+        return "INCOMPLETE"
+    if manager.get("resolve_check") != expected:
+        return "IDENTITY_OR_CONFIGURATION_CHANGED"
+    return "VERIFIED" if manager_action(manager) == "NO_CHANGE" else "UNRESOLVED"
+
+
+def resolve_digest(manager):
+    values = [manager[k] for k in ("manager_id", "configuration_sha256", "live")]
+    return hashlib.sha256(json.dumps(values).encode()).hexdigest()
+
+
 def manager_action(manager):
     if manager["comparison"] == "MISMATCH":
         return "REVIEW_IN_PLACE_RESOLVE"
@@ -278,12 +298,29 @@ def cli(args, settings, env):
     except Exception:
         print(json.dumps({"error": "TRUST_POLICY_OR_INVENTORY_INVALID"}))
         return 1
+    from .controlled import read_prior, protection
+    for row in result.get("certificates", []):
+        if row.get("source") == "operations":
+            try:
+                prior = read_prior(settings, row["fingerprint"])
+                if prior:
+                    row.update(protection(prior, row) or dict(protected=True, eligible=False,
+                                                            action="RETAIN", reason="JOURNAL_REVIEW"))
+            except Exception:
+                row.update(protected=True, eligible=False, action="RETAIN", reason="JOURNAL_UNAVAILABLE")
+                result["errors"]["journal"] = "JOURNAL_UNAVAILABLE"
     if getattr(args, "expired", False):
         result["certificates"] = [r for r in result["certificates"] if r["expired"]]
     result["operation"] = args.operation
     if args.operation == "sync":
         for manager in result["compute_managers"]:
             manager["action"] = manager_action(manager)
+            manager["resolve_check"] = resolve_digest(manager)
+        if getattr(args, "verify_resolve", None) is not None:
+            result["verification"] = ("INCOMPLETE" if result["errors"] else
+                                      resolve_check(result["compute_managers"], args.verify_resolve))
+            if result["verification"] != "VERIFIED":
+                result["errors"]["resolve"] = result["verification"]
     blocked = getattr(args, "apply", False)
     if blocked:
         result["error"] = "APPLY_BLOCKED"

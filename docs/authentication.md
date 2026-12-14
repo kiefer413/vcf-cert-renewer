@@ -21,3 +21,23 @@ Run `vcf-cert-renewer trust authorization --json` using the protected service en
 An optional separate broker API token for Operations trust reads and controlled deletion can be provided through OPERATIONS_API_TOKEN or a mounted OPERATIONS_API_TOKEN_FILE. The broker and verified HTTPS endpoint stay the same. Fleet renewal and NSX continue using VCF_API_TOKEN. For least privilege review administration.api.read_access, administration.certificate.read, adapter/resource visibility and, only for approved operators, administration.certificate.delete or administration.certificate.import.
 
 A referenced certificate can return HTTP 403 even after successful authentication. Check the Operations API and analytics audit logs before changing access. A reference error blocks retry even if the UI lists no objects. The journal preserves the original response status and a safe classification for new submissions. Reconciliation never repeats the DELETE.
+
+### Protected deletions and Compute Manager checks
+
+A recognized reference rejection records only allow-listed types. A
+CERTIFICATE_AUTHORITY reference does not prove X.509 CA capability.
+Unknown 403s and old journals stay blocked for review. A new inventory
+can expose changed visible dependencies but cannot prove a hidden
+reference has gone away. No journal permits automatic resubmission.
+Review other fingerprints separately. An empty Trusted Objects field
+does not authorize deletion.
+
+Run `trust sync --component nsx --dry-run --json` with verified TLS.
+Keep the resolve_check digest before operator-assisted Resolve on the
+existing manager. Independently validate the proposed vCenter identity
+and thumbprint. Stop if credentials must be changed or configuration
+cannot be preserved. Never unregister the manager as part of this check.
+Repeat with `--verify-resolve DIGEST` to require one matching manager,
+the same visible noncredential settings and live TLS fingerprint, a
+matching registered leaf, REGISTERED and UP. This cannot attest to
+hidden credentials. No credential replay or PUT is performed.
