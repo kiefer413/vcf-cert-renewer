@@ -50,3 +50,39 @@ def test_review_and_single_submission(tmp_path, monkeypatch, timeout):
 def test_in_place_decision(comparison, connection, action):
     assert trust.manager_action(dict(comparison=comparison, connection=connection,
                                      registration="REGISTERED")) == action
+
+
+@pytest.mark.parametrize("code,body,expected", [
+    (401, "invalid audience secret", "AUTHENTICATION_REJECTED"),
+    (403, "missing delete permission secret", "FORBIDDEN_UNKNOWN"),
+    (403, "There are objects that trust this certificate: secret", "CERTIFICATE_REFERENCED"),
+])
+def test_safe_rejection(code, body, expected, monkeypatch):
+    assert controlled.decision(SimpleNamespace(status_code=code, text=body)) == expected
+    settings = Settings.load(environ={})
+    record = dict(host=settings.base_url, before=[FP_TEST], fingerprint=FP_TEST, http_status=code)
+    monkeypatch.setattr(controlled, "audit", lambda *args: dict(errors={}, certificates=[dict(fingerprint=FP_TEST)]))
+    assert controlled.reconcile(None, record, settings, {})["state"] == "REJECTED_INVENTORY_UNCHANGED"
+
+
+FP_TEST = "c" * 64
+
+
+@pytest.mark.parametrize("status", [200, 401, 403])
+def test_operations_preflight(status, monkeypatch):
+    settings = Settings.load(environ={"VCF_API_TOKEN": "fleet-secret", "OPERATIONS_API_TOKEN": "ops-secret"})
+    def exchange(s):
+        assert s.api_token == "ops-secret" and s.verify_tls
+        return "dummy"
+    def read(client, path):
+        if status != 200:
+            import requests
+            raise requests.HTTPError("secret", response=SimpleNamespace(status_code=status))
+        return {"roleNames": [], "certificates": []}
+    monkeypatch.setattr(trust, "exchange_token", exchange)
+    monkeypatch.setattr(trust, "get", read)
+    result = trust.authorization(settings)
+    assert result["delete"] == result["certificate_import"] == "UNKNOWN"
+    assert (result["read"] == "VERIFIED") == (status == 200)
+    assert "secret" not in str(result)
+    assert settings.api_token == "fleet-secret"

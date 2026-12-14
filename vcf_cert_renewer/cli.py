@@ -121,6 +121,8 @@ def _parser() -> argparse.ArgumentParser:
     from .trust import SOURCES
     trust_parser = sub.add_parser("trust", help="audit trusted certificates and dependencies")
     operations = trust_parser.add_subparsers(dest="operation", required=True)
+    authorization = operations.add_parser("authorization")
+    authorization.add_argument("--json", action="store_true")
     for operation in ("list", "audit", "sync", "cleanup"):
         command = operations.add_parser(operation)
         command.add_argument("--json", action="store_true")

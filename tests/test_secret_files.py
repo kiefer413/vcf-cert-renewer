@@ -10,6 +10,7 @@ from vcf_cert_renewer.config import ConfigurationError, Settings, SECRET_ENV_NAM
 from vcf_cert_renewer.signer import lego_command
 
 FIELDS = {
+    "OPERATIONS_API_TOKEN": "operations_api_token",
     "VCF_API_TOKEN": "api_token", "SDDC_USERNAME": "sddc_username",
     "SDDC_PASSWORD": "sddc_password", "VCF_CLIENT_ID": "client_id",
     "VCF_CLIENT_SECRET": "client_secret", "DNSUPDATE_TSIG_SECRET": "dns_tsig_secret",

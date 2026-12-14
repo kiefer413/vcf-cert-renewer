@@ -12,7 +12,7 @@ from .auth import exchange_token
 from .client import VcfApiClient
 from .scoped_renewal import _fingerprint, _live, _dns_sans, ROLES
 from .sddc_install import _locked_state, _load, _write
-from .trust import audit, metadata
+from .trust import audit, metadata, operations_settings
 
 PATH = "/suite-api/api/certificate"
 
@@ -77,7 +77,7 @@ def execute(args, settings, env):
             raise ValueError("REVIEW_REQUIRED")
         if datetime.now(timezone.utc) < deadline and args.grace_exception != fp:
             raise ValueError("GRACE_PERIOD")
-        client = VcfApiClient(settings.base_url, exchange_token(settings), verify_tls=True)
+        client = VcfApiClient(settings.base_url, exchange_token(operations_settings(settings)), verify_tls=True)
         record = dict(state="SUBMITTING", fingerprint=fp, before=before, plan=digest,
                       pem=pem.decode("ascii"), host=settings.base_url)
         _write(fd, record)
@@ -87,10 +87,24 @@ def execute(args, settings, env):
                                              verify=True, timeout=settings.timeout_seconds,
                                              allow_redirects=False)
             record["http_status"] = response.status_code
+            record["decision"] = decision(response)
+            request_id = response.headers.get("X-Request-ID")
+            if isinstance(request_id, str) and re.fullmatch(r"[a-zA-Z0-9_-]{8,64}", request_id):
+                record["request_id"] = request_id
         except Exception:
             record["state"] = "UNKNOWN"
         _write(fd, record)
         return reconcile(fd, record, settings, env)
+
+
+def decision(response):
+    if response.status_code == 401:
+        return "AUTHENTICATION_REJECTED"
+    if response.status_code == 403:
+        if "there are objects that trust this certificate" in response.text.lower():
+            return "CERTIFICATE_REFERENCED"
+        return "FORBIDDEN_UNKNOWN"
+    return "ACCEPTED" if response.status_code == 204 else "UNEXPECTED_RESPONSE"
 
 
 def validate(record, fp):
@@ -105,8 +119,12 @@ def reconcile(fd, record, settings, env):
     after = sorted(r["fingerprint"] for r in data["certificates"])
     expected = [v for v in record["before"] if v != record["fingerprint"]]
     state = "REVIEW_REQUIRED"
-    if not data["errors"] and after == expected:
+    if record.get("http_status") in (401, 403):
+        if not data["errors"] and after == record["before"]:
+            state = "REJECTED_INVENTORY_UNCHANGED"
+    elif not data["errors"] and after == expected:
         state = "REMOVED_HEALTH_PENDING"
     record.update(state=state, after=after)
-    _write(fd, record)
-    return {k: record.get(k) for k in ("state", "fingerprint", "http_status")}
+    if fd is not None:
+        _write(fd, record)
+    return {k: record.get(k) for k in ("state", "fingerprint", "http_status", "decision", "request_id")}

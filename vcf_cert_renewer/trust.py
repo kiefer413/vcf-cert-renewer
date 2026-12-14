@@ -188,7 +188,7 @@ def audit(settings, env, component=None):
             if any(urlsplit(u).scheme != "https" for u in (url, settings.token_url)):
                 raise ValueError
             if source == "operations":
-                client = VcfApiClient(url, exchange_token(settings), verify_tls=True)
+                client = VcfApiClient(url, exchange_token(operations_settings(settings)), verify_tls=True)
                 entries = get(client, "/suite-api/api/certificate")["certificates"]
                 rows.extend(operations_entry(item) for item in entries)
                 instances = get(client, "/suite-api/api/adapters")["adapterInstancesInfoDto"]
@@ -233,7 +233,36 @@ def manager_action(manager):
     return "CHECK_REGISTRATION_AND_IDENTITY"
 
 
+def operations_settings(settings):
+    return replace(settings, verify_tls=True,
+                   api_token=settings.operations_api_token or settings.api_token)
+
+
+def authorization(settings):
+    result = dict(read="UNKNOWN", delete="UNKNOWN", certificate_import="UNKNOWN")
+    try:
+        secure = operations_settings(settings)
+        if any(urlsplit(url).scheme != "https" for url in (secure.token_url, secure.base_url)):
+            raise ValueError
+        client = VcfApiClient(secure.base_url, exchange_token(secure), verify_tls=True)
+        user = get(client, "/suite-api/api/auth/currentuser")
+        result["role_count"] = len(user["roleNames"])
+        inventory = get(client, "/suite-api/api/certificate")
+        if not isinstance(inventory["certificates"], list):
+            raise ValueError
+        result["read"] = "VERIFIED"
+    except Exception as exc:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        result["error"] = {401: "AUTHENTICATION_REJECTED", 403: "ACCESS_DENIED"}.get(
+            status, "PREFLIGHT_INCOMPLETE")
+    return result
+
+
 def cli(args, settings, env):
+    if args.operation == "authorization":
+        result = authorization(settings)
+        print(json.dumps(result, sort_keys=True))
+        return int("error" in result)
     if getattr(args, "fingerprint", None):
         from .controlled import execute
         try:
