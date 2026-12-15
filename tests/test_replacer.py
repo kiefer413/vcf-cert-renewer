@@ -86,6 +86,16 @@ class ReplacerTests(unittest.TestCase):
         with self.assertRaises(WorkflowFailedError):
             poll_workflow(self.client, "workflow-1", poll_interval=0)
 
+    def test_fleet_00003_is_terminal_without_import_retry(self):
+        response = Mock()
+        response.json.return_value = {"state": "FAILED", "errorCause": [{"errorCode": "00003"}]}
+        self.client.session.get = Mock(return_value=response)
+        self.client.session.post = Mock()
+        with self.assertRaises(WorkflowFailedError):
+            poll_workflow(self.client, "workflow-1", poll_interval=0)
+        self.client.session.get.assert_called_once()
+        self.client.session.post.assert_not_called()
+
     def test_thumbprint_normalization_ignores_case_and_separators(self):
         plain = "ab" * 32
         coloned = ":".join(["AB"] * 32)

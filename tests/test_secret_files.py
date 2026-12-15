@@ -10,6 +10,8 @@ from vcf_cert_renewer.config import ConfigurationError, Settings, SECRET_ENV_NAM
 from vcf_cert_renewer.signer import lego_command
 
 FIELDS = {
+    "NSX_COMPUTE_MANAGER_VCENTER_USERNAME": "cm_username",
+    "NSX_COMPUTE_MANAGER_VCENTER_PASSWORD": "cm_password",
     "OPERATIONS_API_TOKEN": "operations_api_token",
     "VCF_API_TOKEN": "api_token", "SDDC_USERNAME": "sddc_username",
     "SDDC_PASSWORD": "sddc_password", "VCF_CLIENT_ID": "client_id",

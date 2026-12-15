@@ -279,6 +279,9 @@ def authorization(settings):
 
 
 def cli(args, settings, env):
+    if getattr(args, "compute_manager", False):
+        from .compute_sync import command
+        return command(args, settings, env)
     if args.operation == "authorization":
         result = authorization(settings)
         print(json.dumps(result, sort_keys=True))

@@ -109,3 +109,36 @@ class FullchainTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_minimal_import_and_rotation():
+    from vcf_cert_renewer.importer import import_plan
+    chain = FullchainTests().chain()
+    pem = b"".join(c.public_bytes(serialization.Encoding.PEM) for c in chain)
+    inventory = [dict(thumbprint=c.fingerprint(hashes.SHA256()).hex()) for c in chain]
+    assert import_plan(pem, inventory)["action"] == "REUSE"
+    assert import_plan(pem, inventory[1:])["action"] == "FULL_CHAIN"
+    assert import_plan(pem, inventory[1:], leaf_required=False)["action"] == "REUSE"
+    other = FullchainTests().chain()[1]
+    rotated = [inventory[-1], dict(thumbprint=other.fingerprint(hashes.SHA256()).hex())]
+    plan = import_plan(pem, rotated, leaf_required=False)
+    assert plan["action"] == "CA_ONLY_REVIEW" and plan["missing"] == [inventory[1]["thumbprint"]]
+    with unittest.TestCase().assertRaises(ValueError):
+        import_plan(chain[-1].public_bytes(serialization.Encoding.PEM) * 2, [])
+    with unittest.TestCase().assertRaises(ValueError):
+        import_plan(pem, inventory * 2)
+
+
+def test_identical_import_skips_post():
+    from unittest.mock import Mock, patch
+    from vcf_cert_renewer.importer import import_certificate_chain, CertificateChainInfo
+    chain = FullchainTests().chain()
+    pem = b"".join(c.public_bytes(serialization.Encoding.PEM) for c in chain)
+    entries = [dict(thumbprint=c.fingerprint(hashes.SHA256()).hex()) for c in chain]
+    client = Mock(verify_tls=True)
+    client._request.return_value.json.return_value = {"certificates": entries}
+    with patch("vcf_cert_renewer.importer.resolve_fleet_certificate",return_value={"certificateResourceKey":"id"}), \
+         patch("vcf_cert_renewer.importer.validate_chain_for_csr",return_value=CertificateChainInfo("ops",(),3)):
+        result = import_certificate_chain(client,pem,"ops",validated_csr="validated")
+    assert result["result"] == "REUSED"
+    client._request.assert_called_once_with("GET", "/suite-api/api/certificate")

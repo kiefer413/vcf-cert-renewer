@@ -132,6 +132,8 @@ def _parser() -> argparse.ArgumentParser:
             selection.add_argument("--all", action="store_true")
             selection.add_argument("--expired", action="store_true")
         if operation == "sync":
+            command.add_argument("--compute-manager", action="store_true")
+            command.add_argument("--approved-plan")
             command.add_argument("--verify-resolve", help="compare a prior read-only NSX resolve_check digest")
         if operation == "cleanup":
             command.add_argument("--fingerprint")

@@ -359,7 +359,8 @@ def execute_renewal(client: VcfApiClient, settings: Settings, fqdn: str, *,
             filename=fullchain_path.name, validated_csr=csr,
             on_mutation_attempt=mark_mutation_attempted, **selected)
         mutation_outcome_unknown = False
-        completed_mutations.append("Signed certificate imported into Fleet")
+        if imported.get("result") != "REUSED":
+            completed_mutations.append("Signed certificate imported into Fleet")
         phase = "Fleet certificate replacement request"
         def start_replacement():
             if operation is not None:
