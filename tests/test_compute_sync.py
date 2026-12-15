@@ -90,3 +90,13 @@ def test_already_current(setup):
     before.update(registered=before["live"], connection="UP")
     assert cm.run(client, s, {}, cm.digest(before))["state"] == "NO_CHANGE"
     client._request.assert_not_called()
+
+
+def test_scheduler_uses_provider_and_revision_lock(setup, monkeypatch):
+    settings, client, before = setup
+    monkeypatch.setattr(cm, "NsxApiClient", lambda *a, **k: client)
+    assert cm.scheduled_sync(settings, {}) == "PENDING"
+    assert cm.scheduled_sync(settings, {}) == "PENDING"
+    client._request.assert_called_once()
+    before.update(registered=before["live"], revision=3, connection="UP")
+    assert cm.scheduled_sync(settings, {}) == "VERIFIED"

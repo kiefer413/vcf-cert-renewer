@@ -81,7 +81,7 @@ def _fleet_identity(client, kind, target):
 
 
 class Replacement:
-    def __init__(self, fd, target, live, client, state, kind=None, on_issued=None):
+    def __init__(self, fd, target, live, client, state, kind=None, on_issued=None, without_leaf_import=False):
         self.fd = fd
         self.target = target
         self.kind = kind or TARGETS[target]
@@ -147,14 +147,15 @@ class Replacement:
         self._update(state="VERIFY_PENDING")
         return task
 
-    def start_fleet(self):
-        self._start()
+    def start_fleet(self, **fields):
+        self._start(**fields)
 
     def track_fleet(self, request_id, initial, *, poll_interval, poll_timeout):
         self._update(state="TASK_PENDING", task_id=_task_id(request_id))
         status = self.client._state(initial)
         if status in {"FAILED", "ERROR", "CANCELLED", "CANCELED", "ABORTED"}:
-            self._update(state="TASK_FAILED")
+            from .replacer import fleet_failure_code
+            self._update(state="TASK_FAILED", fleet_error_code=fleet_failure_code(initial))
             raise WorkflowFailedError("Fleet replacement failed")
         if status in SUCCESS_STATES:
             self._update(state="VERIFY_PENDING")
@@ -165,8 +166,8 @@ class Replacement:
         try:
             task = poll_workflow(self.client, self.state["task_id"],
                                  poll_interval=interval, poll_timeout=timeout)
-        except WorkflowFailedError:
-            self._update(state="TASK_FAILED")
+        except WorkflowFailedError as exc:
+            self._update(state="TASK_FAILED", fleet_error_code=getattr(exc, "fleet_code", None))
             raise
         self._update(state="VERIFY_PENDING")
         return task
@@ -201,7 +202,7 @@ class Replacement:
                 **{k: self.state[k] for k in ("task_id", "certificate_id") if k in self.state}}
 
 
-def renew_scoped(settings, target, *, poll_interval, poll_timeout, kind=None, on_issued=None):
+def renew_scoped(settings, target, *, poll_interval, poll_timeout, kind=None, on_issued=None, without_leaf_import=False):
     kind = kind or TARGETS.get(target)
     if kind not in ROLES or settings.acme_mode != "production":
         raise InstallError("TARGET_OR_ACME_MODE_NOT_APPROVED")
@@ -250,6 +251,8 @@ def renew_scoped(settings, target, *, poll_interval, poll_timeout, kind=None, on
                 raise InstallError("NSX_VIP_NOT_CONFIGURED")
             client = NsxApiClient(settings.nsx_url, lambda: exchange_token(settings),
                                   verify_tls=True, timeout_seconds=settings.timeout_seconds)
+        if without_leaf_import and kind != "OPERATIONS":
+            raise InstallError("SCOPED_OPERATIONS_REQUIRED")
         operation = Replacement(fd, target, live, client, state, kind, on_issued)
         if state and state["state"] in INCOMPLETE:
             return operation.reconcile(poll_interval, poll_timeout)
@@ -266,6 +269,7 @@ def renew_scoped(settings, target, *, poll_interval, poll_timeout, kind=None, on
             if inventory_sans.get("ip") or set(inventory_sans.get("dns") or ()) != operation.names:
                 raise InstallError("FLEET_SAN_INVENTORY_MISMATCH")
             execute_renewal(client, settings, target, certificate=active, operation=operation,
+                            **({"without_leaf_import": True} if without_leaf_import else {}),
                             poll_interval=poll_interval, poll_timeout=poll_timeout)
         else:
             active = client.discover(target)["certificate"]

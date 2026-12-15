@@ -156,7 +156,9 @@ def replace_certificate(client: VcfApiClient, fqdn: str, *,
                         expected_certificate: dict[str, Any] | None = None,
                         on_mutation_attempt: Callable[[], None] | None = None,
                         allow_redirects: bool = True,
-                        expected_chain: bytes | None = None
+                        expected_chain: bytes | None = None,
+                        without_leaf_import: bool = False,
+                        capture_inventory: Callable[[list[str]], None] | None = None
                         ) -> tuple[str, dict[str, Any], bytes]:
     """Start the documented Fleet replace workflow. This function performs the PUT."""
     active = resolve_fleet_certificate(client.query_certificates(), fqdn,
@@ -164,10 +166,24 @@ def replace_certificate(client: VcfApiClient, fqdn: str, *,
     certificate_id = active.get("certificateResourceKey")
     if not isinstance(certificate_id, str) or not certificate_id:
         raise ValueError("discovered certificate has no certificateResourceKey")
-    imported = find_imported_certificate(
-        list_imported_certificates(client), thumbprint=thumbprint,
-        common_name=common_name or (None if thumbprint else fqdn))
-    chain = certificate_chain_from_import(imported, search_paths=search_paths)
+    if without_leaf_import:
+        from .importer import import_plan
+        if client.verify_tls is not True or not expected_chain or allow_redirects or capture_inventory is None:
+            raise ValueError("VALIDATED_CHAIN_AND_VERIFIED_TLS_REQUIRED")
+        inventory = list_imported_certificates(client)
+        plan = import_plan(expected_chain, inventory, leaf_required=False)
+        if plan["missing"] or plan["leaf"] != thumbprint:
+            raise ValueError("ISSUER_INVENTORY_OR_LEAF_MISMATCH")
+        fingerprints = sorted(entry["thumbprint"].lower() for entry in inventory)
+        if len(fingerprints) > 64:
+            raise ValueError("INVENTORY_TOO_LARGE")
+        capture_inventory(fingerprints)
+        chain = expected_chain
+    else:
+        imported = find_imported_certificate(
+            list_imported_certificates(client), thumbprint=thumbprint,
+            common_name=common_name or (None if thumbprint else fqdn))
+        chain = certificate_chain_from_import(imported, search_paths=search_paths)
     certificates, info = parse_certificate_chain(chain)
     if expected_chain is not None:
         expected, _ = parse_certificate_chain(expected_chain)
@@ -182,7 +198,7 @@ def replace_certificate(client: VcfApiClient, fqdn: str, *,
     if wanted not in names:
         raise ValueError(f"imported certificate does not contain hostname {fqdn}")
     actual = certificates[0].fingerprint(hashes.SHA256()).hex()
-    if _normalized_thumbprint(actual) != _normalized_thumbprint(imported.get("thumbprint")):
+    if _normalized_thumbprint(actual) != _normalized_thumbprint(thumbprint if without_leaf_import else imported.get("thumbprint")):
         raise ValueError("resolved certificate chain does not match imported thumbprint")
     if on_mutation_attempt:
         on_mutation_attempt()
@@ -199,6 +215,17 @@ def replace_certificate(client: VcfApiClient, fqdn: str, *,
     return client._identifier(payload, response), payload, chain
 
 
+def fleet_failure_code(payload):
+    """Recognize the investigated code without retaining server-controlled text."""
+    if not isinstance(payload, dict):
+        return None
+    causes = payload.get("errorCause")
+    sources = [payload] + (causes if isinstance(causes, list) else [causes])
+    if any(isinstance(item, dict) and item.get("errorCode") == "00003" for item in sources):
+        return "00003"
+    return None
+
+
 def poll_workflow(client: VcfApiClient, request_id: str, *,
                   poll_interval: float = 2, poll_timeout: float = 900) -> dict[str, Any]:
     """Poll the documented Workflow Request endpoint to a terminal state."""
@@ -212,9 +239,9 @@ def poll_workflow(client: VcfApiClient, request_id: str, *,
         if state in _SUCCESS_STATES:
             return payload
         if state in _FAILURE_STATES:
-            raise WorkflowFailedError(
-                f"certificate replacement workflow {request_id} ended with {state}: "
-                f"{payload.get('errorCause') or []}")
+            error = WorkflowFailedError(f"Fleet replacement workflow ended with {state}")
+            error.fleet_code = fleet_failure_code(payload)
+            raise error
         if time.monotonic() >= deadline:
             raise WorkflowTimeoutError(
                 f"certificate replacement workflow {request_id} did not finish in {poll_timeout:g}s")

@@ -156,7 +156,8 @@ def _parser() -> argparse.ArgumentParser:
     monitor.add_argument("--systemd", action="store_true")
 
     scoped = sub.add_parser("renew-scoped", help="renew explicitly approved production targets")
-    scoped.add_argument("--target", action="append", choices=tuple(TARGETS), required=True)
+    scoped.add_argument("--experimental-without-leaf-import", action="store_true")
+    scoped.add_argument("--target", action="append", required=True)
     scoped.add_argument("--accept-unverified-rollback", action="store_true", required=True)
     scoped.add_argument("--poll-timeout", type=int, default=900)
 
@@ -407,7 +408,8 @@ def _print_software_update(state):
     print("Automatic installation disabled")
 
 def main(argv: list[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    parser = _parser()
+    args = parser.parse_args(argv)
     try:
         settings = Settings.load(
             config_path=args.config, secrets_path=args.secrets_file,
@@ -456,11 +458,25 @@ def main(argv: list[str] | None = None) -> int:
             finally:
                 events.close()
         if args.command == "renew-scoped":
+            scoped_targets = dict(TARGETS)
+            if any(target not in scoped_targets for target in args.target):
+                try:
+                    configured, _ = monitoring.policy(os.environ)
+                except ConfigurationError:
+                    parser.error("Unknown scoped renewal target or invalid target policy")
+                scoped_targets.update({host: role for role, host in configured.items()})
+            if any(target not in scoped_targets for target in args.target):
+                parser.error("Unknown scoped renewal target")
+            if args.experimental_without_leaf_import and (
+                    len(args.target) != 1 or scoped_targets[args.target[0]] != "OPERATIONS"):
+                raise ConfigurationError("The experimental path requires one Operations target")
             failed = False
             for target in dict.fromkeys(args.target):
                 try:
                     result = renew_scoped(settings, target, poll_interval=5,
-                                          poll_timeout=args.poll_timeout)
+                                          poll_timeout=args.poll_timeout,
+                                          **({"kind": scoped_targets[target]} if target not in TARGETS else {}),
+                                          **({"without_leaf_import": True} if args.experimental_without_leaf_import else {}))
                 except (InstallError, Stop) as exc:
                     failed = True
                     result = {"result": "BLOCKED", "reason": str(exc)}

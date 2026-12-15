@@ -141,3 +141,18 @@ def command(args, settings, env):
         result = {"state": "BLOCKED_OR_UNCERTAIN"}
     print(json.dumps(result, sort_keys=True))
     return int(result["state"] not in {"VERIFIED", "NO_CHANGE", "UPDATE"})
+
+
+def scheduled_sync(settings, targets):
+    """Use the same revision-bound provider and durable lock as manual apply."""
+    try:
+        if (not settings.cm_enabled or not settings.cm_username or not settings.cm_password
+                or any(urlsplit(url).scheme != "https" for url in (settings.nsx_url, settings.token_url))):
+            return "COMPUTE_MANAGER_CONFIGURATION_REQUIRED"
+        client = NsxApiClient(settings.nsx_url, lambda: exchange_token(replace(settings, verify_tls=True)),
+                              verify_tls=True, timeout_seconds=settings.timeout_seconds)
+        plan = run(client, settings, targets)
+        # Reconcile a pending submission even when the new certificate now matches.
+        return run(client, settings, targets, plan["plan"])["state"]
+    except Exception:
+        return "COMPUTE_MANAGER_BLOCKED_OR_UNCERTAIN"
