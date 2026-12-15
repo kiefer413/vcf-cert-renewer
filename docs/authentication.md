@@ -150,3 +150,28 @@ cannot enter this mode. This interface cannot attest to an external
 diagnostic's implementation or prevent a concurrent server-side change.
 An authoritative supported dependency interface, atomic conditional
 deletion and verified recovery would be needed for unattended force.
+
+### Persistent public certificate archive
+
+Issuance archives existing lego public certificates before lego can overwrite
+them. The signing and chain-building paths store new public certificates and
+previous full chains. Each chain member is a separate SHA-256-indexed PEM under
+`OUTPUT_DIR/.certificate-archive`. Entries are immutable and deduplicated.
+Archive errors emit a fixed warning and do not interrupt issuance or replacement.
+The cleanup path protects a fingerprint when its archive material is missing,
+malformed or inconsistent. Archive entries are retained after expiry and after
+Operations cleanup.
+
+Keep the existing Linux output directory or Docker/Kubernetes `/data` mount
+persistent and include it in state backups. Archive population reads selected
+directories without recursion and reads regular members of explicitly named
+tar backups without extracting files. It writes only reconstructed public
+certificates. First inspect the planned fingerprints.
+
+    python3 -m vcf_cert_renewer trust archive --existing --backup /path/to/selected.tar --dry-run
+
+Remove --dry-run to populate the persistent archive when authorized.
+Repeat --directory for additional certificate directories. The cleanup engine
+consults this archive first. TRUST_CLEANUP_CERTIFICATE_DIR remains available for
+external material if a fingerprint has no archive entry. The archive is not
+a VMware recovery backup and holds no private keys.

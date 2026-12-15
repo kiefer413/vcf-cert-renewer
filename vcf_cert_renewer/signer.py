@@ -312,6 +312,9 @@ def sign_csr(settings: Settings, csr_path: Path) -> dict[str, Any]:
     verify_lego_provider(settings)
     account_path = settings.output_dir / "acme" / settings.acme_mode
     account_path.mkdir(parents=True, exist_ok=True)
+    from .certificate_archive import archive_files
+    directory = account_path / "certificates"
+    archive_files(settings.output_dir, directory.glob("*.crt"))
     try:
         subprocess.run(
             command, env=environment, check=True, capture_output=True, text=True)
@@ -326,6 +329,8 @@ def sign_csr(settings: Settings, csr_path: Path) -> dict[str, Any]:
 
 
 def _signed_summary(settings, fqdn, leaf_path, issuer_path, result):
+    from .certificate_archive import archive_files
+    archive_files(settings.output_dir, (leaf_path, issuer_path))
     certificates, info = parse_certificate_chain(leaf_path.read_bytes())
     leaf = certificates[0]
     not_before = getattr(leaf, "not_valid_before_utc", None) or leaf.not_valid_before

@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import re
+import tarfile
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -282,6 +283,21 @@ def cli(args, settings, env):
     if getattr(args, "compute_manager", False):
         from .compute_sync import command
         return command(args, settings, env)
+    if args.operation == "archive":
+        from .certificate_archive import discover, save
+        try:
+            if not (args.existing or args.directory or args.backup):
+                raise ValueError("ARCHIVE_SOURCE_REQUIRED")
+            found, rejected = discover(settings.output_dir, existing=args.existing,
+                                       directories=args.directory, backups=args.backup)
+            fingerprints = sorted(found) if args.dry_run else sorted(
+                save(settings.output_dir, cert) for cert in found.values())
+            print(json.dumps(dict(state="PLAN" if args.dry_run else "ARCHIVED",
+                                  fingerprints=fingerprints, rejected=rejected), sort_keys=True))
+            return 0
+        except (OSError, ValueError, EOFError, tarfile.TarError):
+            print(json.dumps({"state": "ARCHIVE_SOURCE_OR_WRITE_FAILED"}))
+            return 1
     if args.operation == "authorization":
         result = authorization(settings)
         print(json.dumps(result, sort_keys=True))

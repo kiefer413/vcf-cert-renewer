@@ -27,6 +27,11 @@ cert_id = "43b7b14d-f816-48dc-a558-11504f851eae"
 mode = os.environ["VCF_SMOKE_MODE"]
 paths = ("acme/production/accounts/fixture.key", "acme/production/certificates/fixture.crt",
          "metadata/renewal.json")
+from vcf_cert_renewer.certificate_archive import load, save
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+archive_marker = root / "metadata/archive-fingerprint"
 if mode == "fresh":
     for name in paths:
         assert not (root / name).exists(), name
@@ -35,6 +40,14 @@ if mode == "fresh":
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("synthetic-only")
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "archive.example")])
+    at = datetime.now(timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+            .public_key(key.public_key()).serial_number(1)
+            .not_valid_before(at - timedelta(days=2)).not_valid_after(at - timedelta(days=1))
+            .sign(key, hashes.SHA256()))
+    archive_marker.write_text(save(root, cert))
     with _locked_state(root, ".renew-nsx") as fd:
         _write(fd, {"version": 1, "target": target, "state": "SUBMITTING",
                     "recovery": "UNVERIFIED_ACKNOWLEDGED", "expected": fp,
@@ -43,6 +56,8 @@ else:
     for name in paths:
         path = root / name
         assert path.read_text() == "synthetic-only" and path.stat().st_mode & 0o777 == 0o600
+    archived = load(root, archive_marker.read_text())
+    assert archived.subject.rfc4514_string() == "CN=archive.example"
     state = json.loads((root / ".renew-nsx/state.json").read_text())
     assert state["certificate_id"] == cert_id and state["state"] == "SUBMITTING"
     assert (root / ".scheduler/state.json").is_file()

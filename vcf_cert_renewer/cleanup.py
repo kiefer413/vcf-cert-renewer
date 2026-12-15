@@ -45,21 +45,26 @@ def classify(row, live, cert, now, grace, protected):
     return "ELIGIBLE"
 
 
-def material(env, rows):
+def material(settings, env, rows):
+    from .certificate_archive import load, certificates, read_file, fingerprint
     directory = env.get("TRUST_CLEANUP_CERTIFICATE_DIR")
-    if not directory:
-        return {}
-    path = Path(directory)
     result = {}
     for fp in rows:
         try:
-            with (path / (fp + ".pem")).open("rb") as stream:
-                raw = stream.read(65537)
-            if len(raw) > 65536 or raw.count(b"-----BEGIN CERTIFICATE-----") != 1:
+            cert = load(settings.output_dir, fp)
+        except FileNotFoundError:
+            if not directory:
                 continue
-            result[fp] = metadata(x509.load_pem_x509_certificate(raw))
+            try:
+                matches = certificates(read_file(Path(directory) / (fp + ".pem")))
+                if len(matches) != 1 or fingerprint(matches[0]) != fp:
+                    continue
+                cert = matches[0]
+            except (OSError, ValueError):
+                continue
         except (OSError, ValueError):
             continue
+        result[fp] = metadata(cert)
     return result
 
 
@@ -92,26 +97,29 @@ def observe(settings, env):
     return rows, data
 
 
-def plan(settings, env, observation):
+def plan(settings, env, observation, *, as_of=None):
     from .controlled import read_prior
     rows, data = observation
-    now = datetime.now(timezone.utc)
+    now = as_of if as_of is not None else datetime.now(timezone.utc)
     grace = timedelta(days=int(env.get("TRUST_CLEANUP_GRACE_DAYS", "7")))
     if not timedelta() <= grace <= timedelta(days=36500):
         raise ValueError("INVALID_GRACE")
     protected = set(filter(None, env.get("TRUST_PROTECTED_SHA256", "").lower().split(",")))
     if any(not HEX.fullmatch(fp) for fp in protected):
         raise ValueError("INVALID_PROTECTED_FINGERPRINT")
-    certs = material(env, rows)
+    certs = material(settings, env, rows)
     result = []
     for fp, row in sorted(rows.items()):
+        expired = datetime.fromisoformat(row["not_after"]) <= now
         info = certs.get(fp)
         reason = classify(row, data["live"], info, now, grace, protected)
         if read_prior(settings, fp) or (settings.output_dir / (".trust-delete-b34-"+fp) / "state.json").exists():
             reason = "HISTORICAL_JOURNAL"
-        result.append(dict(fingerprint=fp, expires=row["not_after"], expired=row["expired"],
+        result.append(dict(fingerprint=fp, expires=row["not_after"], expired=expired,
                            grace_eligible=now >= datetime.fromisoformat(row["not_after"]) + grace,
                            ca=info["basic_constraints"]["ca"] if info and info["fingerprint"]==fp and info["basic_constraints"] else None,
+                           x509=info,
+                           active_endpoint=fp in data["live"].values(),
                            known_dependencies=row.get("dependencies", []), trusted_objects=row.get("trusted_objects"),
                            action="DELETE_FORCE_FALSE" if reason=="ELIGIBLE" else "RETAIN", reason=reason))
     return result

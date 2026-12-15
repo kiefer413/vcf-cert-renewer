@@ -121,6 +121,11 @@ def _parser() -> argparse.ArgumentParser:
     from .trust import SOURCES
     trust_parser = sub.add_parser("trust", help="audit trusted certificates and dependencies")
     operations = trust_parser.add_subparsers(dest="operation", required=True)
+    archive = operations.add_parser("archive", help="populate persistent public certificate history")
+    archive.add_argument("--existing", action="store_true", help="scan recognized output directories")
+    archive.add_argument("--directory", action="append", type=Path, default=[])
+    archive.add_argument("--backup", action="append", type=Path, default=[])
+    archive.add_argument("--dry-run", action="store_true")
     authorization = operations.add_parser("authorization")
     authorization.add_argument("--json", action="store_true")
     for operation in ("list", "audit", "sync", "cleanup"):
@@ -648,7 +653,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command in {"replace-certificate", "replace"}:
             certificate = _require_supported_fleet_target(
                 client.query_certificates(), args.fqdn, "replace")
-            search_paths = settings.output_dir.glob("**/*.pem") if settings.output_dir.exists() else ()
+            search_paths = (path for path in settings.output_dir.glob("**/*.pem")
+                            if ".certificate-archive" not in path.relative_to(settings.output_dir).parts)
             request_id, initial, chain = replace_certificate(
                 client, args.fqdn, thumbprint=args.thumbprint,
                 common_name=args.common_name, search_paths=search_paths,
@@ -667,6 +673,8 @@ def main(argv: list[str] | None = None) -> int:
             result = import_certificate_chain(
                 client, args.certificate.read_bytes(), args.fqdn,
                 filename=args.certificate.name, expected_certificate=certificate)
+            from .certificate_archive import archive_files
+            archive_files(settings.output_dir, (args.certificate,))
             print(json.dumps(result, indent=2, sort_keys=True)); return 0
         if args.command == "discover" and args.all_targets:
             print(json.dumps(discover_inventory(client, page_size=args.page_size),
