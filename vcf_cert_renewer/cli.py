@@ -136,6 +136,7 @@ def _parser() -> argparse.ArgumentParser:
             command.add_argument("--approved-plan")
             command.add_argument("--verify-resolve", help="compare a prior read-only NSX resolve_check digest")
         if operation == "cleanup":
+            command.add_argument("--self-reference", action="store_true")
             command.add_argument("--fingerprint")
             command.add_argument("--recovery-pem", type=Path)
             command.add_argument("--approved-plan")

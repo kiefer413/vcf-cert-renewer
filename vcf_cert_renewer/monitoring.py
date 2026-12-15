@@ -30,6 +30,7 @@ CATALOG = {
     "VCF-3300": "ERROR", "VCF-4000": "CRITICAL", "VCF-4100": "CRITICAL",
     "VCF-5000": "INFO", "VCF-6000": "INFO", "VCF-6010": "INFO",
     "VCF-6020": "WARNING", "VCF-6030": "INFO",
+    "VCF-7108": "INFO",
 }
 SEVERITY = {"INFO": 6, "WARNING": 4, "ERROR": 3, "CRITICAL": 2}
 HOST = re.compile(r"(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"

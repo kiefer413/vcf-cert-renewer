@@ -98,3 +98,55 @@ A missing member retains full import, including a new leaf. The CA-only
 calculation is a planning function, not an enabled replacement policy.
 Inventory presence does not establish a trust binding or authorize cleanup.
 Single-certificate and unverified legacy paths do not use this optimization.
+
+### Operations expired Trusted Certificates cleanup
+
+`trust cleanup --component operations --dry-run --json` inventories and
+classifies certificates with verified TLS. Set `TRUST_CLEANUP_ENABLED=true`
+to opt in to standard apply and daily scheduler execution.
+`TRUST_CLEANUP_EXPIRED_ONLY` defaults to true and must stay true.
+`TRUST_CLEANUP_GRACE_DAYS` defaults to seven. The scheduler evaluates
+cleanup independently of renewal eligibility. It makes at most one
+deletion attempt per run and always uses force=false. The server
+retains its reference check. An opaque refusal, interrupted attempt,
+changed inventory or integration state blocks later mutations.
+
+Set `TRUST_CLEANUP_CERTIFICATE_DIR` to an operator-maintained read-only
+directory of public PEM certificates named by lowercase SHA-256 with
+a .pem suffix. Suite API inventory lacks sufficient X.509 data to
+classify arbitrary entries. Missing or mismatched PEMs stay protected.
+Use `TRUST_PROTECTED_SHA256` for additional comma-separated protections.
+Provide all five roles in the normal target policy. The provider locks
+the existing scoped renewal, SDDC install and Compute Manager journals
+while applying. Coordinate other administrative clients and VCF jobs
+separately. Existing B25 and B34 journals stay intact. The status JSON
+contains the latest persisted cleanup result and per-certificate decision.
+The per-fingerprint attempt journal prevents resubmission.
+
+For individually approved self-reference cleanup only, set
+`TRUST_CLEANUP_SELF_REFERENCES_ENABLED=true` and provide an absolute path
+to an operator-owned executable via `TRUST_CLEANUP_DIAGNOSTIC`. The app
+passes only the fingerprint and supplies no credentials. The executable
+must bind to this Operations appliance, verify build and persistence
+schema, and execute the B31 read-only snapshot checks with its existing
+authorized identity. Return only the following JSON shape and current UTC
+observed_at. Extra keys, mismatched build, additional consumers or stale
+evidence fail closed. No database provider or credentials are installed.
+
+    {"schema":1,"product":"9.1.2.0","build":25946717,"fingerprint":"<sha256>",
+     "references":[{"type":"CERTIFICATE_AUTHORITY","id":"<same sha256>"}],
+     "adapter_count":0,"other_consumers":0,"observed_at":"<ISO8601 UTC>"}
+
+Use `trust cleanup --component operations --self-reference --fingerprint
+FP --dry-run --json` to produce the plan. Apply requires `--apply
+--approved-plan DIGEST --reviewed-empty FP` in place of dry-run. This
+explicit acknowledgement means the operator reviewed the single
+self-reference and the absence of other consumers. Confirm recovery
+coverage, coordinate a maintenance window, and monitor TLS, adapter
+collection and alarms over two full collection intervals after apply.
+The write path rechecks reference evidence immediately before durable
+intent and sends at most one force=true request. The scheduled path
+cannot enter this mode. This interface cannot attest to an external
+diagnostic's implementation or prevent a concurrent server-side change.
+An authoritative supported dependency interface, atomic conditional
+deletion and verified recovery would be needed for unattended force.

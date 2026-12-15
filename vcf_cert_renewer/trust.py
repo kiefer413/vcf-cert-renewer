@@ -286,6 +286,18 @@ def cli(args, settings, env):
         result = authorization(settings)
         print(json.dumps(result, sort_keys=True))
         return int("error" in result)
+    if args.operation == "cleanup" and (
+            getattr(args,"self_reference",False) or not getattr(args,"fingerprint",None)):
+        from . import cleanup
+        try:
+            if args.component not in (None,"operations"):
+                raise ValueError
+            result = (cleanup.self_reference(args,settings,env) if getattr(args,"self_reference",False)
+                      else cleanup.run(settings,env,apply=args.apply))
+        except Exception:
+            result = {"state":"BLOCKED_OR_UNCERTAIN"}
+        print(json.dumps(result,sort_keys=True))
+        return int(result["state"] not in {"PLAN","DELETED","REFERENCED","NO_ELIGIBLE_CERTIFICATE"})
     if getattr(args, "fingerprint", None):
         from .controlled import execute
         try:
@@ -332,6 +344,17 @@ def cli(args, settings, env):
 
 
 def summary(output):
+    result = advisory_summary(output)
+    if (output / ".trust-cleanup" / "state.json").exists():
+        try:
+            with _locked_state(output,".trust-cleanup") as fd:
+                result["cleanup"] = _load(fd,lambda v: None,max_bytes=262144)
+        except Exception:
+            result["cleanup"] = {"state":"UNAVAILABLE"}
+    return result
+
+
+def advisory_summary(output):
     try:
         if not (output / ".trust" / "state.json").exists():
             return {}
@@ -353,6 +376,17 @@ def scheduled(settings, env, events):
                     ("TRUST_CLEANUP_ENABLED", "false"))]
         if not any(enabled):
             return
+        if enabled[2]:
+            from .cleanup import run
+            try:
+                cleanup = run(settings,env,apply=True)
+            except Exception:
+                cleanup = {"state":"BLOCKED_OR_UNCERTAIN"}
+            events.emit("VCF-7108", outcome=cleanup["state"], component="OPERATIONS",
+                        fingerprint=cleanup.get("fingerprint"),
+                        reasons=dict(Counter(row["reason"] for row in cleanup.get("certificates",[]))))
+        if not any(enabled[:2]):
+            return
         with _locked_state(settings.output_dir, ".trust") as fd:
             old = _load(fd, validate_summary)
             result = audit(settings, env)
@@ -361,7 +395,7 @@ def scheduled(settings, env, events):
             counts["PROTECTED"] = sum(bool(r["expired"]) for r in result["certificates"])
             counts["MISMATCH"] = sum(m["comparison"] == "MISMATCH" for m in result["compute_managers"])
             counts["SYNC_REQUIRED"] = counts["MISMATCH"]
-            counts["APPLY_BLOCKED"] = sum(enabled[1:])
+            counts["APPLY_BLOCKED"] = int(enabled[1])
             digest = hashlib.sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()
             if old.get("digest") != digest or old.get("counts") != counts:
                 for key, event in EVENTS.items():
