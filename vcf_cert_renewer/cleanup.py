@@ -115,13 +115,24 @@ def plan(settings, env, observation, *, as_of=None):
         reason = classify(row, data["live"], info, now, grace, protected)
         if read_prior(settings, fp) or (settings.output_dir / (".trust-delete-b34-"+fp) / "state.json").exists():
             reason = "HISTORICAL_JOURNAL"
+        evidence = None
+        if expired and env.get("TRUST_CLEANUP_DIAGNOSTIC"):
+            try:
+                evidence = diagnostic(env, fp, appliance=urlsplit(settings.base_url).hostname)
+                status = evidence["classification"]
+                reason = {"NONE": reason,
+                          "SELF_REFERENCE": "SELF_REFERENCE" if reason == "ELIGIBLE" else reason,
+                          "CONSUMERS": "KNOWN_CONSUMER", "INCONSISTENT": "DEPENDENCY_UNKNOWN"}[status]
+            except (OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
+                reason = "DEPENDENCY_UNKNOWN"
         result.append(dict(fingerprint=fp, expires=row["not_after"], expired=expired,
                            grace_eligible=now >= datetime.fromisoformat(row["not_after"]) + grace,
                            ca=info["basic_constraints"]["ca"] if info and info["fingerprint"]==fp and info["basic_constraints"] else None,
-                           x509=info,
+                           x509=info, dependency_diagnostic=evidence,
                            active_endpoint=fp in data["live"].values(),
                            known_dependencies=row.get("dependencies", []), trusted_objects=row.get("trusted_objects"),
-                           action="DELETE_FORCE_FALSE" if reason=="ELIGIBLE" else "RETAIN", reason=reason))
+                           action="DELETE_FORCE_FALSE" if reason=="ELIGIBLE" else
+                           "REVIEW_SELF_REFERENCE" if reason=="SELF_REFERENCE" else "RETAIN", reason=reason))
     return result
 
 
@@ -216,7 +227,14 @@ def run(settings, env, *, apply=False):
                         raise ValueError("HISTORICAL_JOURNAL")
                     if _load(journal,validate,max_bytes=LIMIT):
                         raise ValueError("DUPLICATE_INTENT")
-                    result["state"]=submit(settings,env,candidate,stable(observation),journal)
+                    if env.get("TRUST_CLEANUP_DIAGNOSTIC"):
+                        def recheck():
+                            evidence = diagnostic(env,candidate,appliance=urlsplit(settings.base_url).hostname)
+                            if evidence["classification"]!="NONE":
+                                raise ValueError("DEPENDENCY_EVIDENCE_CHANGED")
+                        result["state"]=submit(settings,env,candidate,stable(observation),journal,recheck=recheck)
+                    else:
+                        result["state"]=submit(settings,env,candidate,stable(observation),journal)
                     result["fingerprint"]=candidate
             _write(fd,result)
             return result
@@ -226,7 +244,7 @@ def name_for(fp):
     return ".trust-cleanup-attempt-"+fp
 
 
-def diagnostic(env, fp):
+def diagnostic(env, fp, *, appliance=None):
     """Optional operator-owned read-only diagnostic, with a pinned contract."""
     command=Path(env["TRUST_CLEANUP_DIAGNOSTIC"])
     if not command.is_absolute():
@@ -236,6 +254,8 @@ def diagnostic(env, fp):
     if len(response.stdout)>8192:
         raise ValueError("DIAGNOSTIC_TOO_LARGE")
     evidence=json.loads(response.stdout)
+    if appliance is not None:
+        return validate_dependency(evidence, fp, appliance)
     expected=dict(schema=1,product="9.1.2.0",build=25946717,fingerprint=fp,
                   references=[{"type":"CERTIFICATE_AUTHORITY","id":fp}],adapter_count=0,other_consumers=0)
     if any(type(evidence.get(key)) is not int for key in ("schema","build","adapter_count","other_consumers")):
@@ -244,6 +264,50 @@ def diagnostic(env, fp):
     if evidence!=expected or not timedelta()<=datetime.now(timezone.utc)-stamp<=timedelta(seconds=30):
         raise ValueError("DEPENDENCY_EVIDENCE_INVALID")
     return evidence
+
+
+def validate_dependency(evidence, fp, appliance):
+    from .operations_dependencies import PRODUCT, BUILD, TYPES
+    from uuid import UUID
+    expected = {"schema":2,"product":PRODUCT,"build":BUILD,"appliance":appliance,"fingerprint":fp}
+    required = expected.keys() | {"references","adapters","adapter_count","other_consumers","classification","observed_at"}
+    if set(evidence)!=required or any(evidence[k]!=v or type(evidence[k]) is not type(v) for k,v in expected.items()):
+        raise ValueError("DEPENDENCY_EVIDENCE_INVALID")
+    stamp = datetime.fromisoformat(evidence["observed_at"])
+    if not timedelta() <= datetime.now(timezone.utc)-stamp <= timedelta(seconds=30):
+        raise ValueError("STALE_DEPENDENCY_EVIDENCE")
+    refs, adapters = evidence["references"], evidence["adapters"]
+    if not isinstance(refs,list) or not isinstance(adapters,list):
+        raise ValueError("INVALID_DEPENDENCY_LIST")
+    for item in refs:
+        if set(item)!={"type","id"} or item["type"] not in TYPES or not re.fullmatch(r"[ -~]{1,256}",item["id"]):
+            raise ValueError("INVALID_REFERENCE")
+    for item in adapters:
+        if (set(item)!={"id","name","fingerprints"} or str(UUID(item["id"]))!=item["id"]
+                or not isinstance(item["name"],str) or not isinstance(item["fingerprints"],list)):
+            raise ValueError("INVALID_ADAPTER")
+    other = evidence["other_consumers"]
+    if (type(evidence["adapter_count"]) is not int or evidence["adapter_count"]!=len(adapters)
+            or type(other) is not int or other<0):
+        raise ValueError("DEPENDENCY_COUNTS_INVALID")
+    associated = {item["id"] for item in adapters}
+    consistent = associated=={r["id"] for r in refs if r["type"]=="ADAPTER_INSTANCE"}
+    consistent &= len(associated)==len(adapters) and len({(r["type"],r["id"]) for r in refs})==len(refs)
+    self_ref = {"type":"CERTIFICATE_AUTHORITY","id":fp}
+    if other < sum(r["type"]!="ADAPTER_INSTANCE" and r!=self_ref for r in refs):
+        raise ValueError("DEPENDENCY_COUNTS_INVALID")
+    classification = ("INCONSISTENT" if not consistent else "CONSUMERS" if other or adapters else
+                      "SELF_REFERENCE" if refs==[self_ref] else "NONE")
+    if evidence["classification"]!=classification:
+        raise ValueError("DEPENDENCY_CLASSIFICATION_INVALID")
+    return evidence
+
+
+def self_proof(env, fp, settings):
+    evidence = diagnostic(env,fp,appliance=urlsplit(settings.base_url).hostname)
+    if evidence["classification"]!="SELF_REFERENCE":
+        raise ValueError("SELF_REFERENCE_NOT_VERIFIED")
+    return {key:value for key,value in evidence.items() if key!="observed_at"}
 
 
 def self_reference(args, settings, env):
@@ -256,10 +320,10 @@ def self_reference(args, settings, env):
             stack.enter_context(mutation_locks(settings.output_dir))
         observation=observe(settings,env)
         rows=plan(settings,env,observation)
-        if not any(r["fingerprint"]==fp and r["reason"]=="ELIGIBLE" for r in rows):
+        if not any(r["fingerprint"]==fp and r["reason"]=="SELF_REFERENCE" for r in rows):
             raise ValueError("PROTECTED")
         before=stable(observation)
-        proof=diagnostic(env,fp)
+        proof=self_proof(env,fp,settings)
         digest=sha256(json.dumps([settings.base_url,before,proof],sort_keys=True).encode()).hexdigest()
         if not args.apply:
             return dict(state="REVIEW_REQUIRED",plan=digest,fingerprint=fp)
@@ -276,5 +340,7 @@ def self_reference(args, settings, env):
         fd=stack.enter_context(_locked_state(settings.output_dir,name_for(fp)))
         if _load(fd,validate,max_bytes=LIMIT):
             raise ValueError("DUPLICATE_INTENT")
-        return dict(state=submit(settings,env,fp,before,fd,force=True,
-                                 recheck=lambda: diagnostic(env,fp)),fingerprint=fp)
+        def recheck():
+            if self_proof(env,fp,settings)!=proof:
+                raise ValueError("DEPENDENCY_EVIDENCE_CHANGED")
+        return dict(state=submit(settings,env,fp,before,fd,force=True,recheck=recheck),fingerprint=fp)

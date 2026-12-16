@@ -123,19 +123,40 @@ separately. Existing B25 and B34 journals stay intact. The status JSON
 contains the latest persisted cleanup result and per-certificate decision.
 The per-fingerprint attempt journal prevents resubmission.
 
-For individually approved self-reference cleanup only, set
-`TRUST_CLEANUP_SELF_REFERENCES_ENABLED=true` and provide an absolute path
-to an operator-owned executable via `TRUST_CLEANUP_DIAGNOSTIC`. The app
-passes only the fingerprint and supplies no credentials. The executable
-must bind to this Operations appliance, verify build and persistence
-schema, and execute the B31 read-only snapshot checks with its existing
-authorized identity. Return only the following JSON shape and current UTC
-observed_at. Extra keys, mismatched build, additional consumers or stale
-evidence fail closed. No database provider or credentials are installed.
+### Optional Operations dependency diagnostic
 
-    {"schema":1,"product":"9.1.2.0","build":25946717,"fingerprint":"<sha256>",
-     "references":[{"type":"CERTIFICATE_AUTHORITY","id":"<same sha256>"}],
-     "adapter_count":0,"other_consumers":0,"observed_at":"<ISO8601 UTC>"}
+Run the concrete provider locally on the Operations appliance under an
+already authorized administrator identity:
+
+    python3 -m vcf_cert_renewer.operations_dependencies --allow-local-read SHA256
+
+The same module file also runs standalone under Python 3. It uses
+noninteractive local PostgreSQL access and a bounded repeatable-read,
+read-only transaction. It pins the installed 9.1.2.0 component version
+and the persistence and model artifact hashes for appliance build 25946717.
+It checks SQL column types and parses the certificate's stored reference
+list as bytes without Java deserialization. It independently checks
+adapter certificate IDs and searches the relevant integration registers.
+Opaque and unregistered consumers are outside this evidence.
+
+To opt in on the renewer, set `TRUST_CLEANUP_DIAGNOSTIC` to an absolute
+operator-owned executable. It receives the fingerprint as its only
+argument and must execute the above provider on the configured Operations
+appliance using existing authorized access. For example, an approved
+local launcher can exec the standalone provider with
+`--allow-local-read "$1"`. Across hosts, use the administrator's existing
+authorized, host-verified transport. Keep the executable and access
+configuration under administrator control. No DB credentials or PostgreSQL
+client are required on the renewer host. The cleanup planner validates
+schema 2, the build, appliance hostname, exact fingerprint and freshness.
+Known consumers and diagnostic failures protect the certificate. No
+registered references can qualify for force=false after the usual gates.
+A sole self-reference requires individual review.
+
+For individually approved self-reference cleanup, also set
+`TRUST_CLEANUP_SELF_REFERENCES_ENABLED=true`. The scheduler never submits
+force=true. With a configured diagnostic, an eligible standard apply
+rechecks that there are zero registered references before intent.
 
 Use `trust cleanup --component operations --self-reference --fingerprint
 FP --dry-run --json` to produce the plan. Apply requires `--apply
