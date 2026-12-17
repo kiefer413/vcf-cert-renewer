@@ -130,3 +130,14 @@ def test_fleet_import_identity_requires_exact_record(monkeypatch):
         "applianceFqdn": "unrelated.example.com"})
     with pytest.raises(InstallError, match="FLEET_TARGET_IDENTITY_UNVERIFIED"):
         scoped._fleet_identity(client, "OPERATIONS", "ops.example.com")
+
+
+def test_experimental_cli_uses_configured_operations_target(monkeypatch):
+    monkeypatch.setenv("VCF_RENEW_TARGETS", "OPERATIONS=ops.example.com")
+    monkeypatch.setattr("vcf_cert_renewer.cli.Settings.load", Mock())
+    run = Mock(return_value={"result": "SKIPPED"})
+    monkeypatch.setattr("vcf_cert_renewer.cli.renew_scoped", run)
+    assert main(["renew-scoped", "--target", "ops.example.com",
+                 "--accept-unverified-rollback", "--experimental-without-leaf-import"]) == 0
+    assert run.call_args.kwargs["kind"] == "OPERATIONS"
+    assert run.call_args.kwargs["without_leaf_import"] is True

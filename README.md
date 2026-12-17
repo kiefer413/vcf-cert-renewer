@@ -2,7 +2,7 @@
 
 ## Docker / Podman and Kubernetes
 
-Use `ghcr.io/kiefer413/vcf-cert-renewer:1.5.2` (amd64/arm64). Python, dependencies
+Use `ghcr.io/kiefer413/vcf-cert-renewer:1.6.0` (amd64/arm64). Python, dependencies
 and lego are included. See the **[container deployment guide](CONTAINER_DEPLOYMENT.md)**
 for Docker/Podman/Compose installation and the official
 [Kubernetes CronJob](deploy/kubernetes/cronjob.yaml), including plan-first setup
@@ -317,3 +317,7 @@ outside the renewal window.
 
 The scheduler checks for software updates daily. Use `check-update` for an immediate
 check or `status --all` for cached results. See [software update notifications](docs/automation-monitoring.md#software-update-notifications).
+
+## Certificate trust lifecycle
+
+Use [trust inventory and audit](docs/trust.md) on Linux or Docker to compare trusted certificates with live TLS and review blocked cleanup and synchronization plans. A separate reviewed staging-leaf cleanup trial requires explicit approval.

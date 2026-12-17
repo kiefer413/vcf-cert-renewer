@@ -109,3 +109,59 @@ class FullchainTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_minimal_import_and_rotation():
+    from vcf_cert_renewer.importer import import_plan
+    chain = FullchainTests().chain()
+    pem = b"".join(c.public_bytes(serialization.Encoding.PEM) for c in chain)
+    inventory = [dict(thumbprint=c.fingerprint(hashes.SHA256()).hex()) for c in chain]
+    assert import_plan(pem, inventory)["action"] == "REUSE"
+    assert import_plan(pem, inventory[1:])["action"] == "FULL_CHAIN"
+    assert import_plan(pem, inventory[1:], leaf_required=False)["action"] == "REUSE"
+    other = FullchainTests().chain()[1]
+    rotated = [inventory[-1], dict(thumbprint=other.fingerprint(hashes.SHA256()).hex())]
+    plan = import_plan(pem, rotated, leaf_required=False)
+    assert plan["action"] == "CA_ONLY_REVIEW" and plan["missing"] == [inventory[1]["thumbprint"]]
+    with unittest.TestCase().assertRaises(ValueError):
+        import_plan(chain[-1].public_bytes(serialization.Encoding.PEM) * 2, [])
+    with unittest.TestCase().assertRaises(ValueError):
+        import_plan(pem, inventory * 2)
+
+
+def test_identical_import_skips_post():
+    from unittest.mock import Mock, patch
+    from vcf_cert_renewer.importer import import_certificate_chain, CertificateChainInfo
+    chain = FullchainTests().chain()
+    pem = b"".join(c.public_bytes(serialization.Encoding.PEM) for c in chain)
+    entries = [dict(thumbprint=c.fingerprint(hashes.SHA256()).hex()) for c in chain]
+    client = Mock(verify_tls=True)
+    client._request.return_value.json.return_value = {"certificates": entries}
+    with patch("vcf_cert_renewer.importer.resolve_fleet_certificate",return_value={"certificateResourceKey":"id"}), \
+         patch("vcf_cert_renewer.importer.validate_chain_for_csr",return_value=CertificateChainInfo("ops",(),3)):
+        result = import_certificate_chain(client,pem,"ops",validated_csr="validated")
+    assert result["result"] == "REUSED"
+    client._request.assert_called_once_with("GET", "/suite-api/api/certificate")
+
+
+def test_direct_fleet_put_uses_full_chain_without_leaf_in_inventory():
+    from unittest.mock import Mock, patch
+    from vcf_cert_renewer.replacer import replace_certificate
+    chain = FullchainTests().chain()
+    pem = b"".join(c.public_bytes(serialization.Encoding.PEM) for c in chain)
+    entries = [dict(thumbprint=c.fingerprint(hashes.SHA256()).hex()) for c in chain]
+    client = Mock(verify_tls=True)
+    response = Mock(status_code=200)
+    response.json.return_value = {"id": "request"}
+    client._request.side_effect = [Mock(json=Mock(return_value={"certificates": entries[1:]})), response]
+    capture = Mock()
+    from vcf_cert_renewer.importer import parse_certificate_chain
+    _, info = parse_certificate_chain(pem)
+    with patch("vcf_cert_renewer.replacer.resolve_fleet_certificate",
+               return_value={"certificateResourceKey": "resource"}):
+        replace_certificate(client, info.dns_names[0], thumbprint=entries[0]["thumbprint"],
+                            expected_chain=pem, without_leaf_import=True, allow_redirects=False,
+                            capture_inventory=capture)
+    assert [call.args[0] for call in client._request.call_args_list] == ["GET", "PUT"]
+    assert client._request.call_args.kwargs["json"]["certificateChain"] == pem.decode()
+    capture.assert_called_once_with(sorted(item["thumbprint"] for item in entries[1:]))

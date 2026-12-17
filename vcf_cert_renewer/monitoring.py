@@ -15,7 +15,7 @@ import subprocess
 from threading import Event, Thread
 from uuid import uuid4
 
-from . import __version__, updates
+from . import __version__, updates, trust
 from .config import ConfigurationError
 from .renewer import RenewalExecutionError
 from .scoped_renewal import ROLES, renew_scoped
@@ -23,12 +23,14 @@ from .sddc_install import InstallError, _load, _locked_state, _write
 from .task_guard import Stop
 
 CATALOG = {
+    **dict.fromkeys(trust.EVENTS.values(), "WARNING"),
     "VCF-1000": "INFO", "VCF-1010": "INFO", "VCF-1100": "INFO", "VCF-1110": "INFO", "VCF-1200": "INFO",
     "VCF-2000": "WARNING", "VCF-2100": "WARNING", "VCF-2200": "WARNING",
     "VCF-3000": "ERROR", "VCF-3100": "ERROR", "VCF-3200": "ERROR",
     "VCF-3300": "ERROR", "VCF-4000": "CRITICAL", "VCF-4100": "CRITICAL",
     "VCF-5000": "INFO", "VCF-6000": "INFO", "VCF-6010": "INFO",
     "VCF-6020": "WARNING", "VCF-6030": "INFO",
+    "VCF-7108": "INFO",
 }
 SEVERITY = {"INFO": 6, "WARNING": 4, "ERROR": 3, "CRITICAL": 2}
 HOST = re.compile(r"(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
@@ -336,13 +338,26 @@ def scheduled(settings, events, environ, stop=None):
                 events.emit("VCF-1010", **fields, outcome="SKIPPED",
                             error_code="OUTSIDE_RENEWAL_WINDOW", expires=record["expires"],
                             fingerprint=record["fingerprint"])
+        if getattr(settings, "cm_scheduled", False) and not (stop is not None and stop.is_set()):
+            from .compute_sync import scheduled_sync
+            vc_record = records.get("VCENTER", {})
+            if vc_record.get("pending_operation") or vc_record.get("status") in {"FAILED", "UNRESOLVED"}:
+                sync_outcome = "VCENTER_REVIEW_REQUIRED"
+            else:
+                sync_outcome = scheduled_sync(settings, targets)
+            state["compute_manager_sync"] = {"status": sync_outcome, "last_check": now()}
+            if sync_outcome not in {"NO_CHANGE", "VERIFIED"}:
+                failures += 1
+                events.emit("VCF-3300", operation_id=operation_id, error_code=sync_outcome,
+                            component="NSX_COMPUTE_MANAGER")
         state.update(running=False, last_completion=now(), failures=failures)
         if not failures:
             state["last_successful_check"] = state["last_completion"]
         _write(fd, state)
         events.emit("VCF-1000", operation_id=operation_id,
                     outcome="FAILED" if failures else "COMPLETE", failures=failures)
-        return int(bool(failures))
+    trust.scheduled(settings, environ, events)
+    return int(bool(failures))
 
 
 def _age(timestamp):
@@ -387,6 +402,7 @@ def status(settings, environ, timer=False):
     if state.get("failures") and not any("FAILED" in item or "UNRESOLVED" in item for item in issues):
         issues.append("SCHEDULER_FAILED")
     return {**state, "healthy": not issues, "issues": issues,
+            "trust": trust.summary(settings.output_dir),
             "software_update": updates.status(settings.output_dir, environ)}
 
 
