@@ -105,23 +105,36 @@ Single-certificate and unverified legacy paths do not use this optimization.
 classifies certificates with verified TLS. Set `TRUST_CLEANUP_ENABLED=true`
 to opt in to standard apply and daily scheduler execution.
 `TRUST_CLEANUP_EXPIRED_ONLY` defaults to true and must stay true.
-`TRUST_CLEANUP_GRACE_DAYS` defaults to seven. The scheduler evaluates
-cleanup independently of renewal eligibility. It makes at most one
-deletion attempt per run and always uses force=false. The server
-retains its reference check. An opaque refusal, interrupted attempt,
-changed inventory or integration state blocks later mutations.
+`TRUST_CLEANUP_GRACE_DAYS` defaults to seven and can be increased. The
+scheduler evaluates cleanup independently of renewal eligibility. It makes
+at most one deletion attempt per run and uses force=false. Eligibility
+requires fresh dependency evidence and exact X.509 evidence. Missing,
+inconsistent or unavailable diagnostics protect the certificate. Every
+ADAPTER_INSTANCE reference protects the certificate as a potential
+trust anchor for signed replacement, even when endpoint TLS is healthy
+and presents a different leaf. Other registered consumers are protected.
+The server retains its reference check.
 
-Set `TRUST_CLEANUP_CERTIFICATE_DIR` to an operator-maintained read-only
-directory of public PEM certificates named by lowercase SHA-256 with
-a .pem suffix. Suite API inventory lacks sufficient X.509 data to
-classify arbitrary entries. Missing or mismatched PEMs stay protected.
-Use `TRUST_PROTECTED_SHA256` for additional comma-separated protections.
-Provide all five roles in the normal target policy. The provider locks
-the existing scoped renewal, SDDC install and Compute Manager journals
-while applying. Coordinate other administrative clients and VCF jobs
-separately. Existing B25 and B34 journals stay intact. The status JSON
-contains the latest persisted cleanup result and per-certificate decision.
-The per-fingerprint attempt journal prevents resubmission.
+The persistent public archive supplies X.509 material. Set
+`TRUST_CLEANUP_CERTIFICATE_DIR` only for external public PEM certificates
+named by lowercase SHA-256 with a .pem suffix. Missing or mismatched
+evidence stays protected. Use `TRUST_PROTECTED_SHA256` for explicitly
+protected fingerprints. Provide all five roles in the normal target
+policy. The provider locks the existing scoped renewal, SDDC install
+and Compute Manager journals while applying. Coordinate other
+administrative clients and VCF jobs separately. Existing audit journals
+remain available. The old single-leaf staging CLI is read-only.
+
+An acknowledged deletion is VERIFY_PENDING until two complete collection
+intervals are recorded against unchanged inventory, TLS and adapter
+configuration, with advancing telemetry and no new active alarms.
+Run `trust cleanup --component operations --reconcile --json` to sample
+the pending journal without issuing DELETE, or let subsequent enabled
+scheduler runs reconcile it. The status JSON and VCF-7108 log show the
+cleanup state. An opaque refusal, interrupted submission with no durable
+204, or unexpected state goes to REVIEW_REQUIRED and requires review.
+An attempt remains durable and cannot be resubmitted. Older DELETED
+journals retain their historical meaning.
 
 ### Optional Operations dependency diagnostic
 

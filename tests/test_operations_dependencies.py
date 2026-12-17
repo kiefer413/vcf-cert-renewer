@@ -118,7 +118,7 @@ def test_stale_and_wrong_build():
 
 @pytest.mark.parametrize("refs,association,reason",[
     ([],False,"ELIGIBLE"),([("CERTIFICATE_AUTHORITY",FP)],False,"SELF_REFERENCE"),
-    ([("ADAPTER_INSTANCE",ADAPTER)],True,"KNOWN_CONSUMER"),
+    ([("ADAPTER_INSTANCE",ADAPTER)],True,"ADAPTER_TRUST_ANCHOR"),
     ([],True,"DEPENDENCY_UNKNOWN"),
 ])
 def test_plan_with_diagnostics(tmp_path,monkeypatch,refs,association,reason):
@@ -130,7 +130,7 @@ def test_plan_with_diagnostics(tmp_path,monkeypatch,refs,association,reason):
     evidence=provider.inspect(snapshot(refs,association),FP,HOST)
     diagnostic=Mock(return_value=evidence)
     monkeypatch.setattr(cleanup,"diagnostic",diagnostic)
-    assert cleanup.plan(s,{},({FP:row},{"live":{}}))[0]["reason"]=="ELIGIBLE"
+    assert cleanup.plan(s,{},({FP:row},{"live":{}}))[0]["reason"]=="DEPENDENCY_UNKNOWN"
     diagnostic.assert_not_called()
     assert cleanup.plan(s,{"TRUST_CLEANUP_DIAGNOSTIC":"/fixture"},({FP:row},{"live":{}}))[0]["reason"]==reason
 
@@ -146,3 +146,16 @@ def test_controlled_authorization_denies_wrong_plan(tmp_path,monkeypatch):
     with pytest.raises(ValueError,match="APPROVAL"):
         cleanup.self_reference(args,s,{"TRUST_CLEANUP_SELF_REFERENCES_ENABLED":"true"})
     submit.assert_not_called()
+
+
+def test_provider_failure_protects_verified_leaf(tmp_path,monkeypatch):
+    s=Settings.load(environ={"OUTPUT_DIR":str(tmp_path),"VCF_URL":"https://"+HOST})
+    expiry=(datetime.now(timezone.utc)-timedelta(days=8)).isoformat()
+    row=dict(fingerprint=FP,subject="CN=leaf",not_after=expiry)
+    cert=dict(row,basic_constraints={"ca":False},key_usage=[])
+    monkeypatch.setattr(cleanup,"material",lambda *a:{FP:cert})
+    monkeypatch.setattr(cleanup,"diagnostic",Mock(side_effect=subprocess.TimeoutExpired("diag",20)))
+    result=cleanup.plan(s,{"TRUST_CLEANUP_DIAGNOSTIC":"/fixture"},({FP:row},{"live":{"VCENTER":"b"*64}}))
+    assert result[0]["reason"]=="DEPENDENCY_UNKNOWN" and result[0]["action"]=="RETAIN"
+    with pytest.raises(ValueError,match="INVALID_GRACE"):
+        cleanup.plan(s,{"TRUST_CLEANUP_GRACE_DAYS":"6"},({FP:row},{"live":{}}))

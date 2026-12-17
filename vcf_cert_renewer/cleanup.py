@@ -87,6 +87,8 @@ def observe(settings, env):
     if {a["id"] for a in adapters} != set(data["configurations"]) or len(adapters)!=data["adapter_count"]:
         raise ValueError("ADAPTER_INVENTORY_CHANGED")
     data["collection"] = []
+    data["activity"] = {}
+    intervals = []
     for adapter in adapters:
         ident = str(UUID(adapter["id"]))
         resource = get(client,"/suite-api/api/resources/"+ident)
@@ -94,7 +96,42 @@ def observe(settings, env):
         config = {k:adapter.get(k) for k in ("resourceKey","collectorId","monitoringInterval","credentialInstanceId","physicalDatacenterId")}
         data["configurations"][ident]=sha256(json.dumps(config,sort_keys=True).encode()).hexdigest()
         data["collection"].append(dict(id=ident,states=states))
+        interval = adapter.get("monitoringInterval")
+        heartbeat, collected = adapter.get("lastHeartbeat"), adapter.get("lastCollected")
+        if (type(interval) is not int or not 1 <= interval <= 1440
+                or type(heartbeat) is not int or heartbeat <= 0
+                or (collected is not None and type(collected) is not int)):
+            raise ValueError("INCOMPLETE_COLLECTION_TELEMETRY")
+        intervals.append(interval)
+        data["activity"][ident] = [heartbeat,collected]
+    data["interval_seconds"] = max(intervals)*60
+    data["active_alerts"] = active_alerts(client)
+    data["observed_at"] = datetime.now(timezone.utc).isoformat()
     return rows, data
+
+
+def active_alerts(client):
+    alerts = set()
+    seen = set()
+    total = None
+    for page in range(20):
+        data = get(client, f"/suite-api/api/alerts?page={page}&pageSize=1000")
+        info = data["pageInfo"]
+        count = info["totalCount"]
+        if (type(count) is not int or not 0 <= count <= 20000 or info["page"] != page
+                or info["pageSize"] != 1000 or (total is not None and count != total)):
+            raise ValueError("INCOMPLETE_ALERT_INVENTORY")
+        total = count
+        for alert in data["alerts"]:
+            ident = alert["alertId"]
+            if ident in seen:
+                raise ValueError("DUPLICATE_ALERT")
+            seen.add(ident)
+            if alert["status"] == "ACTIVE":
+                alerts.add(ident)
+        if len(seen) == total:
+            return sorted(alerts)
+    raise ValueError("INCOMPLETE_ALERT_INVENTORY")
 
 
 def plan(settings, env, observation, *, as_of=None):
@@ -102,7 +139,7 @@ def plan(settings, env, observation, *, as_of=None):
     rows, data = observation
     now = as_of if as_of is not None else datetime.now(timezone.utc)
     grace = timedelta(days=int(env.get("TRUST_CLEANUP_GRACE_DAYS", "7")))
-    if not timedelta() <= grace <= timedelta(days=36500):
+    if not timedelta(days=7) <= grace <= timedelta(days=36500):
         raise ValueError("INVALID_GRACE")
     protected = set(filter(None, env.get("TRUST_PROTECTED_SHA256", "").lower().split(",")))
     if any(not HEX.fullmatch(fp) for fp in protected):
@@ -120,11 +157,19 @@ def plan(settings, env, observation, *, as_of=None):
             try:
                 evidence = diagnostic(env, fp, appliance=urlsplit(settings.base_url).hostname)
                 status = evidence["classification"]
-                reason = {"NONE": reason,
-                          "SELF_REFERENCE": "SELF_REFERENCE" if reason == "ELIGIBLE" else reason,
-                          "CONSUMERS": "KNOWN_CONSUMER", "INCONSISTENT": "DEPENDENCY_UNKNOWN"}[status]
+                if status == "INCONSISTENT":
+                    reason = "DEPENDENCY_UNKNOWN"
+                elif any(ref["type"] == "ADAPTER_INSTANCE" for ref in evidence["references"]):
+                    reason = "ADAPTER_TRUST_ANCHOR"
+                elif status == "CONSUMERS":
+                    reason = "KNOWN_CONSUMER"
+                elif status == "SELF_REFERENCE" and reason == "ELIGIBLE":
+                    reason = "SELF_REFERENCE"
             except (OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
-                reason = "DEPENDENCY_UNKNOWN"
+                if reason == "ELIGIBLE":
+                    reason = "DEPENDENCY_UNKNOWN"
+        elif reason == "ELIGIBLE":
+            reason = "DEPENDENCY_UNKNOWN"
         result.append(dict(fingerprint=fp, expires=row["not_after"], expired=expired,
                            grace_eligible=now >= datetime.fromisoformat(row["not_after"]) + grace,
                            ca=info["basic_constraints"]["ca"] if info and info["fingerprint"]==fp and info["basic_constraints"] else None,
@@ -156,16 +201,73 @@ def mutation_locks(output):
 
 def validate(record):
     if (record.get("schema") != 1 or record.get("state") not in
-            {"SUBMITTING", "REVIEW_REQUIRED", "DELETED", "REFERENCED"}
+            {"SUBMITTING", "REVIEW_REQUIRED", "DELETED", "REFERENCED", "VERIFY_PENDING", "VERIFIED"}
             or not HEX.fullmatch(record.get("fingerprint", ""))):
         raise ValueError("INVALID_CLEANUP_JOURNAL")
 
 
-def submit(settings, env, fp, before, fd, *, force=False, recheck=None):
+def telemetry(observation):
+    data = observation[1]
+    return {key:data[key] for key in ("activity","interval_seconds","active_alerts","observed_at")}
+
+
+def reconcile_observation(record, observation):
+    """Advance acknowledged deletes through two health checks. Never send a request."""
+    if record.get("decision") != "ACCEPTED" or record.get("http_status") != 204:
+        return
+    before = record["before"]
+    expected = dict(before, inventory=[fp for fp in before["inventory"] if fp != record["fingerprint"]])
+    actual = stable(observation)
+    sample = telemetry(observation)
+    initial = record["verification_baseline"]
+    prior = record.get("verification_sample")
+    if actual != expected or set(sample["active_alerts"]) - set(initial["active_alerts"]):
+        record.update(state="REVIEW_REQUIRED",verification_blocked=True,after=actual)
+        return
+    record.update(state="VERIFY_PENDING", after=actual)
+    if prior is None:
+        record["verification_sample"] = sample
+        return
+    elapsed = (datetime.fromisoformat(sample["observed_at"])-datetime.fromisoformat(prior["observed_at"])).total_seconds()
+    if elapsed < max(initial["interval_seconds"],sample["interval_seconds"]):
+        return
+    for ident,(heartbeat,collected) in prior["activity"].items():
+        new_heartbeat,new_collected = sample["activity"][ident]
+        if new_heartbeat <= heartbeat or (collected and (not new_collected or new_collected <= collected)):
+            record.update(state="REVIEW_REQUIRED",verification_blocked=True)
+            return
+    checks = record.setdefault("verified_intervals",[])
+    checks.append(sample["observed_at"])
+    record["verification_sample"] = sample
+    if len(checks) == 2:
+        record["state"] = "VERIFIED"
+
+
+def reconcile_pending(output, observation):
+    verified = False
+    for path in sorted(output.glob(".trust-cleanup-attempt-*/state.json")):
+        with _locked_state(output,path.parent.name) as journal:
+            prior = _load(journal,validate,max_bytes=LIMIT)
+            if prior["state"] in {"VERIFY_PENDING","REVIEW_REQUIRED"} and (
+                    prior.get("http_status")==204 and prior.get("verification_baseline")
+                    and not prior.get("verification_blocked")):
+                reconcile_observation(prior,observation)
+                _write(journal,prior)
+                verified |= prior["state"] == "VERIFIED"
+            if prior["state"] not in {"DELETED","REFERENCED","VERIFIED"}:
+                return prior["state"]
+            if prior["state"] in {"DELETED","VERIFIED"} and prior["fingerprint"] in observation[0]:
+                return "REVIEW_REQUIRED"
+    return "VERIFIED" if verified else None
+
+
+def submit(settings, env, fp, before, fd, *, force=False, recheck=None, verification=None):
     settings = operations_settings(settings)
     client = VcfApiClient(settings.base_url, exchange_token(settings), verify_tls=True)
     state = dict(schema=1,state="SUBMITTING",fingerprint=fp,force=force,before=before,
                  started=datetime.now(timezone.utc).isoformat())
+    if verification is not None:
+        state["verification_baseline"] = verification
     if recheck is not None:
         recheck()
     _write(fd,state)
@@ -178,20 +280,35 @@ def submit(settings, env, fp, before, fd, *, force=False, recheck=None):
     state["state"]="REVIEW_REQUIRED"
     _write(fd,state)
     try:
-        after=stable(observe(settings,env))
+        observation=observe(settings,env)
+        after=stable(observation)
     except Exception:
         return state["state"]
     expected=dict(before,inventory=[v for v in before["inventory"] if v!=fp])
     if state["decision"]=="ACCEPTED" and after==expected:
-        state["state"]="DELETED"
+        if verification is None:
+            state["state"]="DELETED"
+        else:
+            reconcile_observation(state,observation)
     elif state["decision"]=="CERTIFICATE_REFERENCED" and after==before:
         state["state"]="REFERENCED"
+    if state["state"]=="REVIEW_REQUIRED":
+        state["verification_blocked"] = True
     state["after"]=after
     _write(fd,state)
     return state["state"]
 
 
-def run(settings, env, *, apply=False):
+def run(settings, env, *, apply=False, reconcile=False):
+    if reconcile:
+        with _locked_state(settings.output_dir,".trust-cleanup") as fd:
+            with mutation_locks(settings.output_dir):
+                observation = observe(settings,env)
+                outcome = reconcile_pending(settings.output_dir,observation)
+                summary = {"state":outcome or "NO_PENDING_VERIFICATION",
+                           "certificates":plan(settings,env,observation)}
+                _write(fd,summary)
+                return summary
     if not apply:
         return {"state":"PLAN", "certificates":plan(settings,env,observe(settings,env))}
     if not enabled(env,"TRUST_CLEANUP_ENABLED"):
@@ -200,14 +317,11 @@ def run(settings, env, *, apply=False):
         with mutation_locks(settings.output_dir):
             observation=observe(settings,env)
             rows=plan(settings,env,observation)
-            for path in settings.output_dir.glob(".trust-cleanup-attempt-*/state.json"):
-                with _locked_state(settings.output_dir,path.parent.name) as journal:
-                    prior=_load(journal,validate,max_bytes=LIMIT)
-                if prior["state"] not in {"DELETED","REFERENCED"} or (
-                        prior["state"]=="DELETED" and prior["fingerprint"] in observation[0]):
-                    result={"state":"REVIEW_REQUIRED","certificates":rows}
-                    _write(fd,result)
-                    return result
+            pending = reconcile_pending(settings.output_dir,observation)
+            if pending:
+                result={"state":pending,"certificates":rows}
+                _write(fd,result)
+                return result
             result={"state":"NO_ELIGIBLE_CERTIFICATE","certificates":rows}
             for row in rows:
                 fp=row["fingerprint"]
@@ -227,14 +341,15 @@ def run(settings, env, *, apply=False):
                         raise ValueError("HISTORICAL_JOURNAL")
                     if _load(journal,validate,max_bytes=LIMIT):
                         raise ValueError("DUPLICATE_INTENT")
-                    if env.get("TRUST_CLEANUP_DIAGNOSTIC"):
-                        def recheck():
-                            evidence = diagnostic(env,candidate,appliance=urlsplit(settings.base_url).hostname)
-                            if evidence["classification"]!="NONE":
-                                raise ValueError("DEPENDENCY_EVIDENCE_CHANGED")
-                        result["state"]=submit(settings,env,candidate,stable(observation),journal,recheck=recheck)
-                    else:
-                        result["state"]=submit(settings,env,candidate,stable(observation),journal)
+                    before = stable(observation)
+                    def recheck():
+                        if stable(observe(settings,env)) != before:
+                            raise ValueError("PREDELETE_SNAPSHOT_CHANGED")
+                        evidence = diagnostic(env,candidate,appliance=urlsplit(settings.base_url).hostname)
+                        if evidence["classification"]!="NONE":
+                            raise ValueError("DEPENDENCY_EVIDENCE_CHANGED")
+                    result["state"]=submit(settings,env,candidate,before,journal,
+                                           recheck=recheck,verification=telemetry(observation))
                     result["fingerprint"]=candidate
             _write(fd,result)
             return result
@@ -329,10 +444,8 @@ def self_reference(args, settings, env):
             return dict(state="REVIEW_REQUIRED",plan=digest,fingerprint=fp)
         if args.approved_plan!=digest or args.reviewed_empty!=fp:
             raise ValueError("APPROVAL_REQUIRED")
-        for path in settings.output_dir.glob(".trust-cleanup-attempt-*/state.json"):
-            with _locked_state(settings.output_dir,path.parent.name) as old:
-                if _load(old,validate,max_bytes=LIMIT)["state"] not in {"DELETED","REFERENCED"}:
-                    raise ValueError("MUTATION_UNRESOLVED")
+        if reconcile_pending(settings.output_dir,observation) not in {None,"VERIFIED"}:
+            raise ValueError("MUTATION_UNRESOLVED")
         stack.enter_context(_locked_state(settings.output_dir,".trust-delete-"+fp))
         from .controlled import read_prior
         if read_prior(settings,fp):
@@ -341,6 +454,9 @@ def self_reference(args, settings, env):
         if _load(fd,validate,max_bytes=LIMIT):
             raise ValueError("DUPLICATE_INTENT")
         def recheck():
+            if stable(observe(settings,env)) != before:
+                raise ValueError("PREDELETE_SNAPSHOT_CHANGED")
             if self_proof(env,fp,settings)!=proof:
                 raise ValueError("DEPENDENCY_EVIDENCE_CHANGED")
-        return dict(state=submit(settings,env,fp,before,fd,force=True,recheck=recheck),fingerprint=fp)
+        return dict(state=submit(settings,env,fp,before,fd,force=True,recheck=recheck,
+                                 verification=telemetry(observation)),fingerprint=fp)

@@ -308,14 +308,23 @@ def cli(args, settings, env):
         try:
             if args.component not in (None,"operations"):
                 raise ValueError
-            result = (cleanup.self_reference(args,settings,env) if getattr(args,"self_reference",False)
-                      else cleanup.run(settings,env,apply=args.apply))
+            if getattr(args,"reconcile",False):
+                if getattr(args,"self_reference",False):
+                    raise ValueError
+                result = cleanup.run(settings,env,reconcile=True)
+            else:
+                result = (cleanup.self_reference(args,settings,env) if getattr(args,"self_reference",False)
+                          else cleanup.run(settings,env,apply=args.apply))
         except Exception:
             result = {"state":"BLOCKED_OR_UNCERTAIN"}
         print(json.dumps(result,sort_keys=True))
-        return int(result["state"] not in {"PLAN","DELETED","REFERENCED","NO_ELIGIBLE_CERTIFICATE"})
+        return int(result["state"] not in {"PLAN","DELETED","REFERENCED","NO_ELIGIBLE_CERTIFICATE",
+                                           "VERIFY_PENDING","VERIFIED","NO_PENDING_VERIFICATION"})
     if getattr(args, "fingerprint", None):
         from .controlled import execute
+        if args.apply or getattr(args,"reconcile",False):
+            print(json.dumps({"state":"LEGACY_JOURNAL_READ_ONLY"}))
+            return 1
         try:
             if args.component != "operations" or not args.recovery_pem:
                 raise ValueError

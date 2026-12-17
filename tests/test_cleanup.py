@@ -85,8 +85,9 @@ def test_historical_absent_leaf_does_not_block_and_unknown_stops(monkeypatch,tmp
     env={"TRUST_CLEANUP_ENABLED":"true"}
     data=dict(live={},configurations={"id":"original"},collection=[])
     monkeypatch.setattr(cleanup,"observe",lambda *a:({FP:{}},data))
+    monkeypatch.setattr(cleanup,"telemetry",lambda *a:{})
     monkeypatch.setattr(cleanup,"plan",lambda *a:[dict(fingerprint=FP,action="DELETE_FORCE_FALSE",reason="ELIGIBLE")])
-    def submit(s,e,fp,before,fd):
+    def submit(s,e,fp,before,fd,**kw):
         cleanup._write(fd,dict(schema=1,state="REVIEW_REQUIRED",fingerprint=fp))
         return "REVIEW_REQUIRED"
     attempt=Mock(side_effect=submit)
@@ -110,3 +111,68 @@ def test_scheduled_cleanup_reports_independently(monkeypatch):
     apply.assert_called_once_with(None,env,apply=True)
     events.emit.assert_called_once_with("VCF-7108",outcome="DELETED",component="OPERATIONS",
                                         fingerprint=FP,reasons={"ELIGIBLE":1})
+
+
+def observation(at, *, inventory=(), heartbeat=100, collected=10, alerts=()):
+    return ({fp:{} for fp in inventory},
+            dict(live={"OPERATIONS":"b"*64},configurations={"adapter":"cfg"},collection=[],
+                 activity={"adapter":[heartbeat,collected]},interval_seconds=300,
+                 active_alerts=list(alerts),observed_at=at.isoformat()))
+
+
+def test_reconcile_acknowledged_delete_after_two_intervals(tmp_path):
+    before=observation(NOW,inventory=[FP])
+    record=dict(schema=1,state="REVIEW_REQUIRED",fingerprint=FP,decision="ACCEPTED",http_status=204,
+                before=cleanup.stable(before),verification_baseline=cleanup.telemetry(before))
+    with cleanup._locked_state(tmp_path,cleanup.name_for(FP)) as fd:
+        cleanup._write(fd,record)
+    start=NOW+timedelta(seconds=10)
+    assert cleanup.reconcile_pending(tmp_path,observation(start))=="VERIFY_PENDING"
+    assert cleanup.reconcile_pending(tmp_path,observation(start+timedelta(seconds=299),
+                                                           heartbeat=101,collected=11))=="VERIFY_PENDING"
+    assert cleanup.reconcile_pending(tmp_path,observation(start+timedelta(minutes=5),
+                                                           heartbeat=101,collected=11))=="VERIFY_PENDING"
+    assert cleanup.reconcile_pending(tmp_path,observation(start+timedelta(minutes=10),
+                                                           heartbeat=102,collected=12))=="VERIFIED"
+    assert cleanup.reconcile_pending(tmp_path,observation(start+timedelta(minutes=11))) is None
+
+
+@pytest.mark.parametrize("reason", ["alarm","collection","unknown_response"])
+def test_failed_verification_never_reopens_deletion(tmp_path,reason):
+    before=observation(NOW,inventory=[FP])
+    record=dict(schema=1,state="REVIEW_REQUIRED",fingerprint=FP,decision="ACCEPTED",http_status=204,
+                before=cleanup.stable(before),verification_baseline=cleanup.telemetry(before))
+    if reason=="unknown_response":
+        record.update(decision="UNKNOWN",http_status=None)
+    with cleanup._locked_state(tmp_path,cleanup.name_for(FP)) as fd:
+        cleanup._write(fd,record)
+    start=NOW+timedelta(seconds=1)
+    if reason=="collection":
+        assert cleanup.reconcile_pending(tmp_path,observation(start))=="VERIFY_PENDING"
+    now=start+timedelta(minutes=5)
+    assert cleanup.reconcile_pending(tmp_path,observation(now,alerts=["new"] if reason=="alarm" else []))=="REVIEW_REQUIRED"
+    assert cleanup.reconcile_pending(tmp_path,observation(now+timedelta(minutes=5),
+                                                           heartbeat=800,collected=100))=="REVIEW_REQUIRED"
+
+
+def test_recheck_blocks_changed_reference_before_intent(tmp_path,monkeypatch):
+    s=Settings.load(environ={"OUTPUT_DIR":str(tmp_path)})
+    base=observation(NOW,inventory=[FP])
+    monkeypatch.setattr(cleanup,"observe",lambda *a:base)
+    monkeypatch.setattr(cleanup,"plan",lambda *a:[dict(fingerprint=FP,action="DELETE_FORCE_FALSE",reason="ELIGIBLE")])
+    monkeypatch.setattr(cleanup,"diagnostic",lambda *a,**kw:{"classification":"CONSUMERS"})
+    client=Mock()
+    monkeypatch.setattr(cleanup,"VcfApiClient",lambda *a,**kw:client)
+    monkeypatch.setattr(cleanup,"exchange_token",lambda *a:"test")
+    with pytest.raises(ValueError,match="DEPENDENCY_EVIDENCE_CHANGED"):
+        cleanup.run(s,{"TRUST_CLEANUP_ENABLED":"true","TRUST_CLEANUP_DIAGNOSTIC":"/fixture"},apply=True)
+    client.session.delete.assert_not_called()
+    assert not (tmp_path/cleanup.name_for(FP)/"state.json").exists()
+
+
+def test_cleanup_scheduler_failure_is_advisory(monkeypatch):
+    from vcf_cert_renewer import trust
+    events=Mock()
+    monkeypatch.setattr(cleanup,"run",Mock(side_effect=RuntimeError))
+    assert trust.scheduled(None,{"TRUST_CLEANUP_ENABLED":"true"},events) is None
+    assert events.emit.call_args.kwargs["outcome"]=="BLOCKED_OR_UNCERTAIN"

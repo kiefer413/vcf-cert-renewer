@@ -151,6 +151,8 @@ def _parser() -> argparse.ArgumentParser:
             mode = command.add_mutually_exclusive_group(required=True)
             mode.add_argument("--dry-run", action="store_true")
             mode.add_argument("--apply", action="store_true")
+            if operation == "cleanup":
+                mode.add_argument("--reconcile", action="store_true")
     sub.add_parser("scheduled", help="run one explicitly configured renewal check")
     sub.add_parser("scheduler", help="run the persistent container scheduler")
     health = sub.add_parser("status", help="read persisted scheduler and certificate health")
