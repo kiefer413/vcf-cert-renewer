@@ -320,4 +320,4 @@ check or `status --all` for cached results. See [software update notifications](
 
 ## Certificate trust lifecycle
 
-Use [trust inventory and audit](docs/trust.md) on Linux or Docker to compare trusted certificates with live TLS and review blocked cleanup and synchronization plans. A separate reviewed staging-leaf cleanup trial requires explicit approval.
+Use [trust inventory and cleanup](docs/trust.md) on Linux or Docker to compare trusted certificates with live TLS, retain public certificate history, and plan expired-leaf cleanup. Opt-in standard cleanup uses server-side `force=false` reference protection. Referenced deletion requires individual approval and explicit administrator verification of replacement trust; inventory membership alone is insufficient.

@@ -176,4 +176,4 @@ without deleting the data volume. Software updates always require an operator.
 
 ## Optional trust audit
 
-See [trust inventory](trust.md). Status JSON includes trust counts and observation time. VCF-7100 through VCF-7107 respectively indicate expiry, suspected stale entries, registered fingerprint mismatch, synchronization needed, unresolved dependency, protected expired entry, incomplete audit and blocked apply. No successful mutation events are emitted.
+See [trust inventory](trust.md). Status JSON includes trust counts and observation time. VCF-7100 through VCF-7107 respectively indicate expiry, suspected stale entries, registered fingerprint mismatch, synchronization needed, unresolved dependency, protected expired entry, incomplete audit and blocked apply. VCF-7108 reports the cleanup journal outcome and protection reasons. HTTP 204 starts verification; only a reconciled VERIFIED journal establishes completion of the implemented post-deletion checks. Referenced deletion is never scheduled.

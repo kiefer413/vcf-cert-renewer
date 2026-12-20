@@ -160,8 +160,7 @@ def plan(settings, env, observation, *, as_of=None):
                            x509=info, dependency_check="SERVER_FORCE_FALSE",
                            active_endpoint=fp in data["live"].values(),
                            known_dependencies=row.get("dependencies", []), trusted_objects=row.get("trusted_objects"),
-                           action="DELETE_FORCE_FALSE" if reason=="ELIGIBLE" else
-                           "REVIEW_SELF_REFERENCE" if reason=="SELF_REFERENCE" else "RETAIN", reason=reason))
+                           action="DELETE_FORCE_FALSE" if reason=="ELIGIBLE" else "RETAIN", reason=reason))
     return result
 
 
