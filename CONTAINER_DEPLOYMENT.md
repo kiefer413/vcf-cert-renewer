@@ -6,7 +6,7 @@ access. You do not install Python or lego on the Docker host or Kubernetes nodes
 The same GHCR image runs on amd64 and arm64, including directly in Kubernetes.
 There is no Kubernetes-specific build.
 
-This guide targets v1.5.2. The image defaults to `DNS_PROVIDER=dnsupdate` for bundled lego 5.4.1. Update older environment files or ConfigMaps that explicitly set `rfc2136`. The signer checks the selected provider with local lego help before invoking ACME.
+This guide targets v1.6.0. The image defaults to `DNS_PROVIDER=dnsupdate` for bundled lego 5.4.1. Update older environment files or ConfigMaps that explicitly set `rfc2136`. The signer checks the selected provider with local lego help before invoking ACME.
 
 The program is a batch workflow: start, inspect certificates, renew those that are
 due, verify, then exit. Use a **CronJob**, not a continuously running Deployment.
@@ -40,7 +40,7 @@ Keep `OUTPUT_DIR=/data`. Preserve TLS verification and configure CSR subject fie
 as needed (see [configuration](.env.example)).
 
 ```sh
-docker pull ghcr.io/kiefer413/vcf-cert-renewer:1.5.2
+docker pull ghcr.io/kiefer413/vcf-cert-renewer:1.6.0
 docker volume create vcf-renewer-data
 ```
 
@@ -75,7 +75,7 @@ docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges \
   --env-file ./container.env \
   --mount type=bind,src="$(pwd)/secrets",dst=/run/secrets,readonly \
   --mount type=volume,src=vcf-renewer-data,dst=/data \
-  ghcr.io/kiefer413/vcf-cert-renewer:1.5.2 plan --all
+  ghcr.io/kiefer413/vcf-cert-renewer:1.6.0 plan --all
 ```
 
 Review target scope before making changes. Set `ACME_MODE=production` and configure
@@ -85,7 +85,7 @@ checking discovery and health. Add only approved roles before running
 permissions in an isolated environment before enabling unattended renewal.
 
 For an offline installation check, use `docker run --rm --network none
- ghcr.io/kiefer413/vcf-cert-renewer:1.5.2 --version` as one command.
+ ghcr.io/kiefer413/vcf-cert-renewer:1.6.0 --version` as one command.
 
 ### Podman and Compose
 
@@ -421,3 +421,22 @@ Software update checks use the public GitHub HTTPS API. They retain their cache 
 check-update --json`. To upgrade, back up the volume, select an explicit version tag,
 pull it and recreate the service with the existing volume and mounts.
 See [update settings and troubleshooting](docs/automation-monitoring.md#software-update-notifications).
+
+## Trust inventory
+
+Run `docker compose run --rm renewer trust audit --json` with the existing secrets and target mapping. See the [audit policy](docs/trust.md) before enabling scheduled reporting.
+
+
+## v1.6.0 initial upgrade and cleanup
+
+Follow the [v1.5.2 upgrade/rollback procedure](docs/upgrade-v1.6.0.md). Keep
+`TRUST_CLEANUP_ENABLED=false` during initial installation and preserve the exact
+Compose project, `/data` volume, UID/GID and secret mounts. The
+[public archive](docs/certificate-archive.md) is `/data/.certificate-archive`;
+cleanup intent and verification state are also persistent under `/data`.
+Standard automated cleanup uses `force=false` only. Referenced deletion requires
+an individually approved one-shot administrative command and manual replacement
+trust verification; it is never run by the scheduler. See
+[permissions, dry runs and approval](docs/authentication.md). Do not use a new
+empty volume to suppress an unresolved journal, or assume successful deletion
+proves compatibility with future signed certificate rotations.

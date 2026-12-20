@@ -118,6 +118,45 @@ def _parser() -> argparse.ArgumentParser:
     install.add_argument("--accept-unverified-rollback", action="store_true",
                          help="acknowledge unverified old-certificate recovery for --apply")
 
+    from .trust import SOURCES
+    trust_parser = sub.add_parser("trust", help="audit trusted certificates and dependencies")
+    operations = trust_parser.add_subparsers(dest="operation", required=True)
+    archive = operations.add_parser("archive", help="populate persistent public certificate history")
+    archive.add_argument("--existing", action="store_true", help="scan recognized output directories")
+    archive.add_argument("--directory", action="append", type=Path, default=[])
+    archive.add_argument("--backup", action="append", type=Path, default=[])
+    archive.add_argument("--dry-run", action="store_true")
+    authorization = operations.add_parser("authorization")
+    authorization.add_argument("--json", action="store_true")
+    for operation in ("list", "audit", "sync", "cleanup"):
+        command = operations.add_parser(operation)
+        command.add_argument("--json", action="store_true")
+        command.add_argument("--component", choices=SOURCES)
+        if operation == "list":
+            selection = command.add_mutually_exclusive_group()
+            selection.add_argument("--all", action="store_true")
+            selection.add_argument("--expired", action="store_true")
+        if operation == "sync":
+            command.add_argument("--approved-plan")
+            command.add_argument("--verify-resolve", help="compare a prior read-only NSX resolve_check digest")
+        if operation == "cleanup":
+            command.add_argument("--referenced", action="store_true", help="prepare an individually approved referenced leaf deletion")
+            command.add_argument("--replacement-fingerprint")
+            command.add_argument("--replacement-endpoint")
+            command.add_argument("--confirmed-replacement-trust", action="store_true")
+            command.add_argument("--trusted-object", action="append", default=[])
+            command.add_argument("--yes", action="store_true", help="approve this exact referenced deletion plan")
+            command.add_argument("--fingerprint")
+            command.add_argument("--recovery-pem", type=Path)
+            command.add_argument("--approved-plan")
+            command.add_argument("--reviewed-empty")
+            command.add_argument("--grace-exception")
+        if operation in ("sync", "cleanup"):
+            mode = command.add_mutually_exclusive_group(required=True)
+            mode.add_argument("--dry-run", action="store_true")
+            mode.add_argument("--apply", action="store_true")
+            if operation == "cleanup":
+                mode.add_argument("--reconcile", action="store_true")
     sub.add_parser("scheduled", help="run one explicitly configured renewal check")
     sub.add_parser("scheduler", help="run the persistent container scheduler")
     health = sub.add_parser("status", help="read persisted scheduler and certificate health")
@@ -129,7 +168,7 @@ def _parser() -> argparse.ArgumentParser:
     monitor.add_argument("--systemd", action="store_true")
 
     scoped = sub.add_parser("renew-scoped", help="renew explicitly approved production targets")
-    scoped.add_argument("--target", action="append", choices=tuple(TARGETS), required=True)
+    scoped.add_argument("--target", action="append", required=True)
     scoped.add_argument("--accept-unverified-rollback", action="store_true", required=True)
     scoped.add_argument("--poll-timeout", type=int, default=900)
 
@@ -380,11 +419,15 @@ def _print_software_update(state):
     print("Automatic installation disabled")
 
 def main(argv: list[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    parser = _parser()
+    args = parser.parse_args(argv)
     try:
         settings = Settings.load(
             config_path=args.config, secrets_path=args.secrets_file,
             overrides={"RENEW_BEFORE_DAYS": args.renew_before_days})
+        if args.command == "trust":
+            from .trust import cli
+            return cli(args, settings, os.environ)
         if args.command == "check-update":
             events = monitoring.Events(os.environ, stream=sys.stderr if args.json else None)
             try:
@@ -426,11 +469,21 @@ def main(argv: list[str] | None = None) -> int:
             finally:
                 events.close()
         if args.command == "renew-scoped":
+            scoped_targets = dict(TARGETS)
+            if any(target not in scoped_targets for target in args.target):
+                try:
+                    configured, _ = monitoring.policy(os.environ)
+                except ConfigurationError:
+                    parser.error("Unknown scoped renewal target or invalid target policy")
+                scoped_targets.update({host: role for role, host in configured.items()})
+            if any(target not in scoped_targets for target in args.target):
+                parser.error("Unknown scoped renewal target")
             failed = False
             for target in dict.fromkeys(args.target):
                 try:
                     result = renew_scoped(settings, target, poll_interval=5,
-                                          poll_timeout=args.poll_timeout)
+                                          poll_timeout=args.poll_timeout,
+                                          **({"kind": scoped_targets[target]} if target not in TARGETS else {}))
                 except (InstallError, Stop) as exc:
                     failed = True
                     result = {"result": "BLOCKED", "reason": str(exc)}
@@ -601,7 +654,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command in {"replace-certificate", "replace"}:
             certificate = _require_supported_fleet_target(
                 client.query_certificates(), args.fqdn, "replace")
-            search_paths = settings.output_dir.glob("**/*.pem") if settings.output_dir.exists() else ()
+            search_paths = (path for path in settings.output_dir.glob("**/*.pem")
+                            if ".certificate-archive" not in path.relative_to(settings.output_dir).parts)
             request_id, initial, chain = replace_certificate(
                 client, args.fqdn, thumbprint=args.thumbprint,
                 common_name=args.common_name, search_paths=search_paths,
@@ -620,6 +674,8 @@ def main(argv: list[str] | None = None) -> int:
             result = import_certificate_chain(
                 client, args.certificate.read_bytes(), args.fqdn,
                 filename=args.certificate.name, expected_certificate=certificate)
+            from .certificate_archive import archive_files
+            archive_files(settings.output_dir, (args.certificate,))
             print(json.dumps(result, indent=2, sort_keys=True)); return 0
         if args.command == "discover" and args.all_targets:
             print(json.dumps(discover_inventory(client, page_size=args.page_size),

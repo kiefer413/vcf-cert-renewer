@@ -15,7 +15,7 @@ ACME_DIRECTORIES = {
 DEFAULT_CONFIG_PATH = Path("/etc/vcf-cert-renewer/config.yaml")
 DEFAULT_SECRETS_PATH = Path("/etc/vcf-cert-renewer/secrets.env")
 SECRET_ENV_NAMES = frozenset({
-    "VCF_API_TOKEN", "SDDC_USERNAME", "SDDC_PASSWORD", "VCF_CLIENT_ID",
+    "OPERATIONS_API_TOKEN", "VCF_API_TOKEN", "SDDC_USERNAME", "SDDC_PASSWORD", "VCF_CLIENT_ID",
     "VCF_CLIENT_SECRET", "DNSUPDATE_TSIG_SECRET", "ACME_EAB_KID", "ACME_EAB_HMAC",
 })
 SECRET_FILE_NAMES = frozenset(name + "_FILE" for name in SECRET_ENV_NAMES)
@@ -156,6 +156,7 @@ class Settings:
     verify_tls: bool
     timeout_seconds: float
     api_token: str | None = field(repr=False)
+    operations_api_token: str | None = field(default=None, repr=False, kw_only=True)
     nsx_url: str = "https://nsxt.vcf.example.com"
     nsx_verify_tls: bool = True
     sddc_url: str = "https://sddc.vcf.example.com"
@@ -265,6 +266,7 @@ class Settings:
             base_url=str(values["VCF_URL"]).rstrip("/"),
             verify_tls=_bool("VCF_VERIFY_TLS", values["VCF_VERIFY_TLS"]),
             timeout_seconds=timeout, api_token=value("VCF_API_TOKEN"),
+            operations_api_token=value("OPERATIONS_API_TOKEN"),
             nsx_url=str(values["NSX_URL"]).rstrip("/"),
             nsx_verify_tls=_bool("NSX_VERIFY_TLS", values["NSX_VERIFY_TLS"]),
             sddc_url=str(values["SDDC_URL"]).rstrip("/"),

@@ -20,3 +20,7 @@ history, treat it as compromised and publish only a clean history.
 EAB KID and HMAC are supplied together through root-only configuration. They are
 passed to lego through environment variables, excluded from Settings repr and
 command arguments. Captured signing output is suppressed on errors.
+
+## Trust policy
+
+[Audit safeguards and recovery requirements](trust.md) cover protected certificates, missing dependencies and fail-closed apply requests. Keep inventory exports private.

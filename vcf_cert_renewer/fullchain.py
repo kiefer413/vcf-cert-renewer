@@ -99,10 +99,13 @@ def build_vcf_fullchain(leaf_path: Path, issuer_path: Path, output_path: Path, *
     for child, issuer in zip(certificates, certificates[1:]):
         _verify_child(child, issuer)
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    from .certificate_archive import archive_files
+    archive_files(output_path.parent, (output_path,))
     output_path.write_bytes(b"".join(
         certificate.public_bytes(serialization.Encoding.PEM)
         for certificate in certificates))
     parse_certificate_chain(output_path.read_bytes())
+    archive_files(output_path.parent, (output_path,))
     return output_path
 
 
