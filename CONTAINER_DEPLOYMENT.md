@@ -425,3 +425,18 @@ See [update settings and troubleshooting](docs/automation-monitoring.md#software
 ## Trust inventory
 
 Run `docker compose run --rm renewer trust audit --json` with the existing secrets and target mapping. See the [audit policy](docs/trust.md) before enabling scheduled reporting.
+
+
+## v1.6.0 initial upgrade and cleanup
+
+Follow the [v1.5.2 upgrade/rollback procedure](docs/upgrade-v1.6.0.md). Keep
+`TRUST_CLEANUP_ENABLED=false` during initial installation and preserve the exact
+Compose project, `/data` volume, UID/GID and secret mounts. The
+[public archive](docs/certificate-archive.md) is `/data/.certificate-archive`;
+cleanup intent and verification state are also persistent under `/data`.
+Standard automated cleanup uses `force=false` only. Referenced deletion requires
+an individually approved one-shot administrative command and manual replacement
+trust verification; it is never run by the scheduler. See
+[permissions, dry runs and approval](docs/authentication.md). Do not use a new
+empty volume to suppress an unresolved journal, or assume successful deletion
+proves compatibility with future signed certificate rotations.

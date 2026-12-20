@@ -40,3 +40,8 @@ HTTP 204 starts `VERIFY_PENDING`. Reconciliation compares inventory, live finger
 The API does not expose all associations or credential contents. Verification covers the documented visible fields. For referenced deletion, the operator must also inspect remaining associations and security policies in the supported UI. Successful current collection or deletion does not establish future signed certificate rotation compatibility. Restoring an expired certificate is not guaranteed. Normal import may reject it, and appliance recovery can involve downtime and rollback of newer data. Establish a suitable recovery basis for each administrative operation.
 
 References: [Certificate DELETE](https://developer.broadcom.com/xapis/vcf-operations-api/latest/suite-api/api/certificate/delete/), [certificate inventory](https://developer.broadcom.com/xapis/vcf-operations-api/latest/suite-api/api/certificate/get/), [global settings](https://developer.broadcom.com/xapis/vcf-operations-api/latest/deployment/), [adapter certificate workflow](https://knowledge.broadcom.com/external/article/315906/how-to-renew-an-adapter-certificate-or-c.html).
+
+
+For initial installation or a v1.5.2 upgrade, keep cleanup disabled and follow the
+[upgrade/rollback procedure](upgrade-v1.6.0.md). Initial archive population is
+covered by the [public certificate archive guide](certificate-archive.md).

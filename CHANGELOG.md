@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.6.0 (release candidate)
+
+- Add public certificate inventory/audit and persistent SHA-256 public certificate history.
+- Add opt-in expired-leaf cleanup with server-side `force=false` reference protection, default seven-day grace, durable intent and post-deletion reconciliation.
+- Add separately approved referenced cleanup; no unattended `force=true` or automatic escalation.
+- Report Standard Certificate Validation without modifying the global setting.
+- Preserve renewal workflows and Linux/Docker persistence; exclude unsupported internals and experimental import/synchronization changes.
+- Document supported-interface limits, manual trust verification, non-guaranteed expired-certificate recovery and future signed rotation compatibility.
+
+See [v1.6.0 release notes](docs/releases/v1.6.0.md) and [upgrade instructions](docs/upgrade-v1.6.0.md).
+
 ## v1.5.2
 
 - Fix native Fleet CSR identity parsing and reuse.

@@ -177,3 +177,19 @@ without deleting the data volume. Software updates always require an operator.
 ## Optional trust audit
 
 See [trust inventory](trust.md). Status JSON includes trust counts and observation time. VCF-7100 through VCF-7107 respectively indicate expiry, suspected stale entries, registered fingerprint mismatch, synchronization needed, unresolved dependency, protected expired entry, incomplete audit and blocked apply. VCF-7108 reports the cleanup journal outcome and protection reasons. HTTP 204 starts verification; only a reconciled VERIFIED journal establishes completion of the implemented post-deletion checks. Referenced deletion is never scheduled.
+
+
+## v1.6.0 cleanup scheduling and initial upgrade
+
+Use the [v1.5.2 upgrade plan](upgrade-v1.6.0.md) rather than reinstalling example
+units over an existing production service. Keep cleanup false during the first
+upgrade. Both renewal and cleanup use the existing scheduler cadence; cleanup
+selection is independent of renewal eligibility and runs after renewal processing.
+There is no new cleanup timer. A cleanup error is advisory and does not change
+the renewal result. It can leave a protected or unresolved cleanup journal that
+requires operator review. Only standard `force=false` cleanup is scheduled.
+
+Populate the [public archive](certificate-archive.md) and inspect a dry run before
+requesting separate enablement approval. The public Standard Certificate
+Validation setting is reported, not automatically changed. Read the
+[administrative referenced-cleanup procedure](authentication.md) separately.

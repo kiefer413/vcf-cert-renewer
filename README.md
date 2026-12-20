@@ -309,15 +309,29 @@ Configure exact targets and explicit unattended recovery policy using the
 [Docker Compose v2 guide](CONTAINER_DEPLOYMENT.md). These are alternative
 deployments. Run one scheduler per VMware environment.
 
-SDDC Manager, vCenter and NSX have completed live replacements. Operations and
-Automation are implemented and mock-tested through Fleet. Production verified
-authenticated discovery and trusted TLS for those two targets. Their live
-issuance and replacement remain unverified because their certificates were
-outside the renewal window.
+SDDC Manager, vCenter and NSX have completed live replacements. Live VCF
+Automation replacement was subsequently verified for v1.5.2. Operations
+replacement remains implemented and regression-tested but has not been
+live-verified. See the [v1.5.2 notes](docs/releases/v1.5.2.md).
 
 The scheduler checks for software updates daily. Use `check-update` for an immediate
 check or `status --all` for cached results. See [software update notifications](docs/automation-monitoring.md#software-update-notifications).
 
-## Certificate trust lifecycle
+## v1.6.0 candidate: certificate cleanup
 
 Use [trust inventory and cleanup](docs/trust.md) on Linux or Docker to compare trusted certificates with live TLS, retain public certificate history, and plan expired-leaf cleanup. Opt-in standard cleanup uses server-side `force=false` reference protection. Referenced deletion requires individual approval and explicit administrator verification of replacement trust; inventory membership alone is insufficient.
+
+
+Cleanup is disabled by default. Automated cleanup uses `force=false` only and a
+configurable seven-day default expiration grace, with active endpoint, CA,
+explicit fingerprint and X.509 evidence protection. Referenced cleanup is a
+separate individually approved administrative operation; it is never scheduled.
+A successful DELETE requires persistent post-deletion reconciliation. Current
+health does not guarantee future signed certificate rotation compatibility, and
+expired certificate restoration is not guaranteed.
+
+Start with the [v1.5.2 upgrade and rollback plan](docs/upgrade-v1.6.0.md),
+[public certificate archive](docs/certificate-archive.md),
+[cleanup permissions and commands](docs/authentication.md), and
+[v1.6.0 release notes](docs/releases/v1.6.0.md). Keep cleanup disabled during the
+initial upgrade. No database access or undocumented VMware API is required.
