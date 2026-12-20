@@ -120,7 +120,7 @@ def test_archive_classifies_with_grace_and_protects_corruption(tmp_path, ca):
     first = cleanup.plan(settings, {}, observation, as_of=expiry + timedelta(days=6))[0]
     assert first["reason"] == "GRACE_PERIOD" and first["ca"] is ca
     second = cleanup.plan(settings, {}, observation, as_of=expiry + timedelta(days=7))[0]
-    assert second["reason"] == ("CA" if ca else "DEPENDENCY_UNKNOWN")
+    assert second["reason"] == ("CA" if ca else "ELIGIBLE")
     path = tmp_path / ".certificate-archive" / (fp + ".pem")
     path.write_bytes(b"malformed")
     assert cleanup.plan(settings, {}, observation, as_of=expiry + timedelta(days=7))[0]["reason"] == "X509_UNAVAILABLE"

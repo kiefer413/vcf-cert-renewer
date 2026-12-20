@@ -275,11 +275,8 @@ class RenewalExecutionError(RuntimeError):
 
 def execute_renewal(client: VcfApiClient, settings: Settings, fqdn: str, *,
                     poll_interval: float = 2, poll_timeout: float = 900,
-                    certificate: dict[str, Any] | None = None, operation=None,
-                    without_leaf_import: bool = False) -> dict[str, Any]:
+                    certificate: dict[str, Any] | None = None, operation=None) -> dict[str, Any]:
     """Run the Fleet flow, safely reuse a matching Automation CSR and track mutations."""
-    if without_leaf_import and (operation is None or operation.kind != "OPERATIONS"):
-        raise ValueError("SCOPED_OPERATIONS_REQUIRED")
     phase = "Fleet certificate discovery"
     completed_mutations: list[str] = []
     replacement_requested = False
@@ -356,35 +353,23 @@ def execute_renewal(client: VcfApiClient, settings: Settings, fqdn: str, *,
         if operation is not None:
             phase = "issued certificate validation"
             replacement_chain = operation.validate_issued(settings, csr_path, fullchain_path).encode("ascii")
-        if without_leaf_import:
-            imported = {"result": "SKIPPED_EXPERIMENT"}
-        else:
-            phase = "Fleet certificate import"
-            imported = import_certificate_chain(
-                client, fullchain_path.read_bytes(), fqdn,
-                filename=fullchain_path.name, validated_csr=csr,
-                on_mutation_attempt=mark_mutation_attempted, **selected)
-            mutation_outcome_unknown = False
-            if imported.get("result") != "REUSED":
-                completed_mutations.append("Signed certificate imported into Fleet")
+        phase = "Fleet certificate import"
+        imported = import_certificate_chain(
+            client, fullchain_path.read_bytes(), fqdn,
+            filename=fullchain_path.name, validated_csr=csr,
+            on_mutation_attempt=mark_mutation_attempted, **selected)
+        mutation_outcome_unknown = False
+        completed_mutations.append("Signed certificate imported into Fleet")
         phase = "Fleet certificate replacement request"
-        inventory_before = None
-
-        def capture_inventory(fingerprints):
-            nonlocal inventory_before
-            inventory_before = fingerprints
-
         def start_replacement():
             if operation is not None:
-                operation.start_fleet(**({"inventory_before": inventory_before} if without_leaf_import else {}))
+                operation.start_fleet()
             mark_mutation_attempted()
 
         replace_request, replace_initial, chain = replace_certificate(
             client, fqdn, thumbprint=str(signed["sha256Thumbprint"]),
             search_paths=[fullchain_path], on_mutation_attempt=start_replacement,
-            **({"allow_redirects": False, "expected_chain": replacement_chain,
-                **({"without_leaf_import": True, "capture_inventory": capture_inventory}
-                   if without_leaf_import else {})}
+            **({"allow_redirects": False, "expected_chain": replacement_chain}
                if operation is not None else {}),
             **selected)
         mutation_outcome_unknown = False

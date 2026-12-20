@@ -15,15 +15,12 @@ ACME_DIRECTORIES = {
 DEFAULT_CONFIG_PATH = Path("/etc/vcf-cert-renewer/config.yaml")
 DEFAULT_SECRETS_PATH = Path("/etc/vcf-cert-renewer/secrets.env")
 SECRET_ENV_NAMES = frozenset({
-    "NSX_COMPUTE_MANAGER_VCENTER_USERNAME", "NSX_COMPUTE_MANAGER_VCENTER_PASSWORD",
     "OPERATIONS_API_TOKEN", "VCF_API_TOKEN", "SDDC_USERNAME", "SDDC_PASSWORD", "VCF_CLIENT_ID",
     "VCF_CLIENT_SECRET", "DNSUPDATE_TSIG_SECRET", "ACME_EAB_KID", "ACME_EAB_HMAC",
 })
 SECRET_FILE_NAMES = frozenset(name + "_FILE" for name in SECRET_ENV_NAMES)
 
 DEFAULTS: dict[str, Any] = {
-    "NSX_COMPUTE_MANAGER_SYNC_ENABLED": False,
-    "NSX_COMPUTE_MANAGER_SCHEDULED_SYNC": False,
     "VCF_TOKEN_ENDPOINT": "https://vcenter.vcf.example.com/acs/t/CUSTOMER/token",
     "VCF_URL": "https://ops.vcf.example.com", "VCF_VERIFY_TLS": True,
     "VCF_TIMEOUT_SECONDS": 30, "NSX_URL": "https://nsxt.vcf.example.com",
@@ -159,10 +156,6 @@ class Settings:
     verify_tls: bool
     timeout_seconds: float
     api_token: str | None = field(repr=False)
-    cm_scheduled: bool = field(default=False, kw_only=True)
-    cm_enabled: bool = field(default=False, kw_only=True)
-    cm_username: str | None = field(default=None, repr=False, kw_only=True)
-    cm_password: str | None = field(default=None, repr=False, kw_only=True)
     operations_api_token: str | None = field(default=None, repr=False, kw_only=True)
     nsx_url: str = "https://nsxt.vcf.example.com"
     nsx_verify_tls: bool = True
@@ -273,10 +266,6 @@ class Settings:
             base_url=str(values["VCF_URL"]).rstrip("/"),
             verify_tls=_bool("VCF_VERIFY_TLS", values["VCF_VERIFY_TLS"]),
             timeout_seconds=timeout, api_token=value("VCF_API_TOKEN"),
-            cm_scheduled=_bool("NSX_COMPUTE_MANAGER_SCHEDULED_SYNC", values["NSX_COMPUTE_MANAGER_SCHEDULED_SYNC"]),
-            cm_enabled=_bool("NSX_COMPUTE_MANAGER_SYNC_ENABLED", values["NSX_COMPUTE_MANAGER_SYNC_ENABLED"]),
-            cm_username=value("NSX_COMPUTE_MANAGER_VCENTER_USERNAME"),
-            cm_password=value("NSX_COMPUTE_MANAGER_VCENTER_PASSWORD"),
             operations_api_token=value("OPERATIONS_API_TOKEN"),
             nsx_url=str(values["NSX_URL"]).rstrip("/"),
             nsx_verify_tls=_bool("NSX_VERIFY_TLS", values["NSX_VERIFY_TLS"]),

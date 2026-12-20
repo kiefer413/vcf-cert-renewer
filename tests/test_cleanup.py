@@ -53,21 +53,6 @@ def test_submission(monkeypatch,tmp_path,status,body,missing,change,expected):
     assert client.session.delete.call_args.kwargs["params"]["force"]=="false"
 
 
-@pytest.mark.parametrize("change", [None,"schema","adapter_count","references"])
-def test_diagnostic(monkeypatch,change):
-    document=dict(schema=1,product="9.1.2.0",build=25946717,fingerprint=FP,
-                  references=[{"type":"CERTIFICATE_AUTHORITY","id":FP}],adapter_count=0,other_consumers=0,
-                  observed_at=datetime.now(timezone.utc).isoformat())
-    if change:
-        document[change]=2
-    monkeypatch.setattr(cleanup.subprocess,"run",lambda *a,**k:SimpleNamespace(stdout=json.dumps(document).encode()))
-    if change:
-        with pytest.raises(ValueError):
-            cleanup.diagnostic({"TRUST_CLEANUP_DIAGNOSTIC":"/opt/diagnostic"},FP)
-    else:
-        assert cleanup.diagnostic({"TRUST_CLEANUP_DIAGNOSTIC":"/opt/diagnostic"},FP)["references"][0]["id"]==FP
-
-
 def test_disabled_and_lock_isolation(tmp_path):
     settings=Settings.load(environ={"OUTPUT_DIR":str(tmp_path)})
     assert cleanup.run(settings,{},apply=True)=={"state":"DISABLED"}
@@ -155,24 +140,206 @@ def test_failed_verification_never_reopens_deletion(tmp_path,reason):
                                                            heartbeat=800,collected=100))=="REVIEW_REQUIRED"
 
 
-def test_recheck_blocks_changed_reference_before_intent(tmp_path,monkeypatch):
-    s=Settings.load(environ={"OUTPUT_DIR":str(tmp_path)})
-    base=observation(NOW,inventory=[FP])
-    monkeypatch.setattr(cleanup,"observe",lambda *a:base)
-    monkeypatch.setattr(cleanup,"plan",lambda *a:[dict(fingerprint=FP,action="DELETE_FORCE_FALSE",reason="ELIGIBLE")])
-    monkeypatch.setattr(cleanup,"diagnostic",lambda *a,**kw:{"classification":"CONSUMERS"})
-    client=Mock()
-    monkeypatch.setattr(cleanup,"VcfApiClient",lambda *a,**kw:client)
-    monkeypatch.setattr(cleanup,"exchange_token",lambda *a:"test")
-    with pytest.raises(ValueError,match="DEPENDENCY_EVIDENCE_CHANGED"):
-        cleanup.run(s,{"TRUST_CLEANUP_ENABLED":"true","TRUST_CLEANUP_DIAGNOSTIC":"/fixture"},apply=True)
-    client.session.delete.assert_not_called()
-    assert not (tmp_path/cleanup.name_for(FP)/"state.json").exists()
-
-
 def test_cleanup_scheduler_failure_is_advisory(monkeypatch):
     from vcf_cert_renewer import trust
     events=Mock()
     monkeypatch.setattr(cleanup,"run",Mock(side_effect=RuntimeError))
     assert trust.scheduled(None,{"TRUST_CLEANUP_ENABLED":"true"},events) is None
     assert events.emit.call_args.kwargs["outcome"]=="BLOCKED_OR_UNCERTAIN"
+
+
+def plan_fixture(monkeypatch, tmp_path):
+    s = Settings.load(environ={"OUTPUT_DIR": str(tmp_path)})
+    expiry = (datetime.now(timezone.utc)-timedelta(days=8)).isoformat()
+    row = dict(fingerprint=FP, not_after=expiry, subject="CN=old", dependencies=[], flags=[], trusted_objects=None)
+    cert = dict(row, basic_constraints={"ca":False}, key_usage=["digital_signature"])
+    monkeypatch.setattr(cleanup, "material", lambda *a: {FP: cert})
+    data = dict(live={},configurations={},collection=[])
+    return s, row, cert, ({FP:row},data)
+
+
+def test_standard_plan_uses_server_check_without_diagnostic(monkeypatch,tmp_path):
+    s,row,cert,obs = plan_fixture(monkeypatch,tmp_path)
+    result=cleanup.plan(s,{},obs)[0]
+    assert result["action"]=="DELETE_FORCE_FALSE"
+    assert result["dependency_check"]=="SERVER_FORCE_FALSE"
+    # Removed legacy launcher settings cannot execute any external command.
+    assert cleanup.plan(s,{"TRUST_CLEANUP_DIAGNOSTIC":"/unsupported"},obs)==[result]
+
+
+@pytest.mark.parametrize("change,reason",[("archive","X509_UNAVAILABLE"),("ca","CA"),
+    ("consumer","KNOWN_CONSUMER"),("active","PROTECTED"),("grace","GRACE_PERIOD")])
+def test_plan_keeps_identity_and_consumer_protection(monkeypatch,tmp_path,change,reason):
+    s,row,cert,obs=plan_fixture(monkeypatch,tmp_path)
+    if change=="archive":monkeypatch.setattr(cleanup,"material",lambda *a:{})
+    if change=="ca":cert["basic_constraints"]["ca"]=True
+    if change=="consumer":row["dependencies"]=["adapter"]
+    if change=="active":obs[1]["live"]["SDDC_MANAGER"]=FP
+    env={"TRUST_CLEANUP_GRACE_DAYS":"9"} if change=="grace" else {}
+    result=cleanup.plan(s,env,obs)[0]
+    assert result["reason"]==reason and result["action"]=="RETAIN"
+
+
+def test_recheck_changed_eligibility_prevents_delete(monkeypatch,tmp_path):
+    s,row,cert,obs=plan_fixture(monkeypatch,tmp_path)
+    monkeypatch.setattr(cleanup,"observe",lambda *a:obs)
+    good=dict(fingerprint=FP,action="DELETE_FORCE_FALSE",reason="ELIGIBLE")
+    plans=iter([[good],[dict(good,action="RETAIN",reason="KNOWN_CONSUMER")]])
+    monkeypatch.setattr(cleanup,"plan",lambda *a:next(plans))
+    monkeypatch.setattr(cleanup,"exchange_token",lambda *a:"synthetic")
+    monkeypatch.setattr(cleanup,"telemetry",lambda *a:{})
+    client=Mock()
+    monkeypatch.setattr(cleanup,"VcfApiClient",lambda *a,**kw:client)
+    with pytest.raises(ValueError,match="PREDELETE_ELIGIBILITY_CHANGED"):
+        cleanup.run(s,{"TRUST_CLEANUP_ENABLED":"true"},apply=True)
+    client.session.delete.assert_not_called()
+    assert not (tmp_path/cleanup.name_for(FP)/"state.json").exists()
+
+
+@pytest.mark.parametrize("value",["true","false"])
+def test_documented_validation_setting(monkeypatch,value):
+    reads=[]
+    def get(client,path):
+        reads.append(path)
+        return dict(key=cleanup.VALIDATION_KEY,values=[value])
+    monkeypatch.setattr(cleanup,"get",get)
+    result=cleanup.standard_validation(Mock())
+    assert reads==["/suite-api/api/deployment/config/globalsettings/"+cleanup.VALIDATION_KEY]
+    assert result["enabled"] is (value=="true")
+    if value=="false":assert "REGISTRATION" in result["impact"]
+
+
+def test_unknown_validation_setting_protects(monkeypatch):
+    monkeypatch.setattr(cleanup,"get",lambda *a:dict(key=cleanup.VALIDATION_KEY,values=[]))
+    with pytest.raises(ValueError,match="VALIDATION_SETTING_UNAVAILABLE"):
+        cleanup.standard_validation(Mock())
+
+
+def referenced_fixture(monkeypatch,tmp_path):
+    from vcf_cert_renewer import monitoring
+    s,row,cert,obs=plan_fixture(monkeypatch,tmp_path)
+    host="sddc.example.com"
+    replacement="b"*64
+    now=datetime.now(timezone.utc)
+    current=dict(fingerprint=replacement,subject="CN="+host,not_before=(now-timedelta(days=1)).isoformat(),
+                 not_after=(now+timedelta(days=30)).isoformat(),dns_sans=[host],basic_constraints={"ca":False})
+    obs[0][replacement]=dict(current)
+    obs[1]["live"]={"SDDC_MANAGER":replacement}
+    obs[1]["validation_setting"]={"enabled":True}
+    args=SimpleNamespace(fingerprint=FP,replacement_fingerprint=replacement,replacement_endpoint=host,
+                         confirmed_replacement_trust=True,trusted_object=["VCF01"],grace_exception=None,
+                         approved_plan=None,yes=False,apply=False)
+    monkeypatch.setattr(monitoring,"policy",lambda e:({"SDDC_MANAGER":host},None))
+    monkeypatch.setattr(cleanup,"material",lambda *a:{FP:cert,replacement:current})
+    monkeypatch.setattr(cleanup,"observe",lambda *a:obs)
+    return s,args,obs
+
+
+@pytest.mark.parametrize("field,value,error",[
+    ("confirmed_replacement_trust",False,"CONFIRMATION"),
+    ("trusted_object",[],"CONFIRMATION"),
+    ("replacement_endpoint","elsewhere.example.com","ENDPOINT"),
+    ("replacement_fingerprint","c"*64,"ENDPOINT"),
+])
+def test_inventory_alone_never_confirms_replacement(monkeypatch,tmp_path,field,value,error):
+    s,args,obs=referenced_fixture(monkeypatch,tmp_path)
+    setattr(args,field,value)
+    with pytest.raises(ValueError,match=error):cleanup.referenced(args,s,{})
+
+
+def test_referenced_plan_binds_objects_and_live_identity(monkeypatch,tmp_path):
+    s,args,obs=referenced_fixture(monkeypatch,tmp_path)
+    result=cleanup.referenced(args,s,{})
+    assert result["approval"]["replacement_trust_confirmed"] is True
+    args.trusted_object=["different adapter"]
+    assert cleanup.referenced(args,s,{})["plan"]!=result["plan"]
+    args.apply=True;args.yes=True;args.approved_plan=result["plan"]
+    with pytest.raises(ValueError,match="INDIVIDUAL_APPROVAL_REQUIRED"):
+        cleanup.referenced(args,s,{})
+
+
+def test_referenced_submit_once_and_persist_approval(monkeypatch,tmp_path):
+    s,args,obs=referenced_fixture(monkeypatch,tmp_path)
+    monkeypatch.setattr(cleanup,"telemetry",lambda *a:{})
+    args.approved_plan=cleanup.referenced(args,s,{})["plan"]
+    args.apply=True;args.yes=True
+    def submit(s,e,fp,before,fd,**kw):
+        assert kw["force"] is True
+        assert kw["approval"]["trusted_objects"]==["VCF01"]
+        kw["recheck"]()
+        cleanup._write(fd,dict(schema=1,state="REVIEW_REQUIRED",fingerprint=fp,approval=kw["approval"]))
+        return "REVIEW_REQUIRED"
+    call=Mock(side_effect=submit)
+    monkeypatch.setattr(cleanup,"submit",call)
+    assert cleanup.referenced(args,s,{})["state"]=="REVIEW_REQUIRED"
+    with pytest.raises(ValueError):cleanup.referenced(args,s,{})
+    call.assert_called_once()
+
+
+def test_referenced_grace_requires_explicit_exception(monkeypatch,tmp_path):
+    s,args,obs=referenced_fixture(monkeypatch,tmp_path)
+    env={"TRUST_CLEANUP_GRACE_DAYS":"10"}
+    with pytest.raises(ValueError,match="GRACE_EXCEPTION_REQUIRED"):
+        cleanup.referenced(args,s,env)
+    args.grace_exception=FP
+    assert cleanup.referenced(args,s,env)["approval"]["grace_exception"]==FP
+
+
+def test_no_force_submission_without_individual_proof(monkeypatch,tmp_path):
+    s=Settings.load(environ={"OUTPUT_DIR":str(tmp_path)})
+    monkeypatch.setattr(cleanup,"exchange_token",lambda *a:"synthetic")
+    client=Mock();monkeypatch.setattr(cleanup,"VcfApiClient",lambda *a,**kw:client)
+    with cleanup._locked_state(tmp_path,cleanup.name_for(FP)) as fd:
+        with pytest.raises(ValueError,match="INDIVIDUAL_APPROVAL_REQUIRED"):
+            cleanup.submit(s,{},FP,{},fd,force=True)
+    client.session.delete.assert_not_called()
+
+
+def test_standard_server_refusal_never_escalates_or_retries(monkeypatch,tmp_path):
+    s,row,cert,obs=plan_fixture(monkeypatch,tmp_path)
+    obs[1].update(activity={},interval_seconds=300,active_alerts=[],
+                  observed_at=datetime.now(timezone.utc).isoformat())
+    monkeypatch.setattr(cleanup,"observe",lambda *a:obs)
+    monkeypatch.setattr(cleanup,"exchange_token",lambda *a:"synthetic")
+    client=Mock()
+    client.session.delete.return_value=SimpleNamespace(status_code=403,
+        text="There are objects that trust this certificate")
+    monkeypatch.setattr(cleanup,"VcfApiClient",lambda *a,**kw:client)
+    env={"TRUST_CLEANUP_ENABLED":"true","TRUST_CLEANUP_SELF_REFERENCES_ENABLED":"true"}
+    assert cleanup.run(s,env,apply=True)["state"]=="REFERENCED"
+    assert cleanup.run(s,env,apply=True)["state"]=="NO_ELIGIBLE_CERTIFICATE"
+    client.session.delete.assert_called_once()
+    assert client.session.delete.call_args.kwargs["params"]["force"]=="false"
+
+
+def test_referenced_recheck_blocks_changed_endpoint(monkeypatch,tmp_path):
+    s,args,obs=referenced_fixture(monkeypatch,tmp_path)
+    monkeypatch.setattr(cleanup,"telemetry",lambda *a:{})
+    args.approved_plan=cleanup.referenced(args,s,{})["plan"]
+    args.apply=True;args.yes=True
+    def submit(s,e,fp,before,fd,**kw):
+        obs[1]["live"]["SDDC_MANAGER"]="c"*64
+        kw["recheck"]()
+        pytest.fail("recheck should stop the request")
+    monkeypatch.setattr(cleanup,"submit",submit)
+    with pytest.raises(ValueError,match="REPLACEMENT_ENDPOINT_MISMATCH"):
+        cleanup.referenced(args,s,{})
+
+
+def test_referenced_rejects_protected_active_and_ca_leaves(monkeypatch,tmp_path):
+    s,args,obs=referenced_fixture(monkeypatch,tmp_path)
+    with pytest.raises(ValueError,match="REFERENCED_CERTIFICATE_PROTECTED"):
+        cleanup.referenced(args,s,{"TRUST_PROTECTED_SHA256":FP})
+    obs[1]["live"]["VCENTER"]=FP
+    with pytest.raises(ValueError,match="REFERENCED_CERTIFICATE_PROTECTED"):
+        cleanup.referenced(args,s,{})
+
+
+def test_removed_experimental_and_internal_commands_are_unavailable():
+    from vcf_cert_renewer.cli import _parser
+    parser=_parser()
+    for argv in (["trust","cleanup","--self-reference","--dry-run"],
+                 ["trust","sync","--compute-manager","--dry-run"],
+                 ["renew-scoped","--target","ops.example.com","--accept-unverified-rollback",
+                  "--experimental-without-leaf-import"]):
+        with pytest.raises(SystemExit):parser.parse_args(argv)

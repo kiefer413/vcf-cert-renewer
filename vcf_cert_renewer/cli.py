@@ -137,11 +137,15 @@ def _parser() -> argparse.ArgumentParser:
             selection.add_argument("--all", action="store_true")
             selection.add_argument("--expired", action="store_true")
         if operation == "sync":
-            command.add_argument("--compute-manager", action="store_true")
             command.add_argument("--approved-plan")
             command.add_argument("--verify-resolve", help="compare a prior read-only NSX resolve_check digest")
         if operation == "cleanup":
-            command.add_argument("--self-reference", action="store_true")
+            command.add_argument("--referenced", action="store_true", help="prepare an individually approved referenced leaf deletion")
+            command.add_argument("--replacement-fingerprint")
+            command.add_argument("--replacement-endpoint")
+            command.add_argument("--confirmed-replacement-trust", action="store_true")
+            command.add_argument("--trusted-object", action="append", default=[])
+            command.add_argument("--yes", action="store_true", help="approve this exact referenced deletion plan")
             command.add_argument("--fingerprint")
             command.add_argument("--recovery-pem", type=Path)
             command.add_argument("--approved-plan")
@@ -164,7 +168,6 @@ def _parser() -> argparse.ArgumentParser:
     monitor.add_argument("--systemd", action="store_true")
 
     scoped = sub.add_parser("renew-scoped", help="renew explicitly approved production targets")
-    scoped.add_argument("--experimental-without-leaf-import", action="store_true")
     scoped.add_argument("--target", action="append", required=True)
     scoped.add_argument("--accept-unverified-rollback", action="store_true", required=True)
     scoped.add_argument("--poll-timeout", type=int, default=900)
@@ -475,16 +478,12 @@ def main(argv: list[str] | None = None) -> int:
                 scoped_targets.update({host: role for role, host in configured.items()})
             if any(target not in scoped_targets for target in args.target):
                 parser.error("Unknown scoped renewal target")
-            if args.experimental_without_leaf_import and (
-                    len(args.target) != 1 or scoped_targets[args.target[0]] != "OPERATIONS"):
-                raise ConfigurationError("The experimental path requires one Operations target")
             failed = False
             for target in dict.fromkeys(args.target):
                 try:
                     result = renew_scoped(settings, target, poll_interval=5,
                                           poll_timeout=args.poll_timeout,
-                                          **({"kind": scoped_targets[target]} if target not in TARGETS else {}),
-                                          **({"without_leaf_import": True} if args.experimental_without_leaf_import else {}))
+                                          **({"kind": scoped_targets[target]} if target not in TARGETS else {}))
                 except (InstallError, Stop) as exc:
                     failed = True
                     result = {"result": "BLOCKED", "reason": str(exc)}

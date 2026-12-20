@@ -106,13 +106,6 @@ def import_certificate_chain(
     if is_automation_external_tls(certificate) and fqdn.rstrip(".").lower() not in {
             name.rstrip(".").lower() for name in info.dns_names}:
         raise ValueError("VCF Automation signed certificate lacks the endpoint DNS SAN")
-    if validated_csr and info.certificate_count > 1 and client.verify_tls is True:
-        # Fleet resolution requires the leaf. Do not send a partial chain on a cache miss.
-        plan = import_plan(pem_chain, list_imported_certificates(client))
-        if plan["action"] == "REUSE":
-            return {"result": "REUSED", "importedCertificateId": plan["leaf"],
-                    "commonName": info.common_name, "dnsNames": list(info.dns_names),
-                    "certificateCount": info.certificate_count, "workflowStatus": "NOT_APPLICABLE"}
     if on_mutation_attempt:
         on_mutation_attempt()
     response = client._request(
@@ -138,41 +131,3 @@ def import_certificate_chain(
             "certificateCount": info.certificate_count,
             "workflowStatus": payload.get("state") or payload.get("status")
             or "NOT_APPLICABLE"}
-
-
-def import_plan(chain, inventory, *, leaf_required=True):
-    """Compare a validated full chain with a store. Membership alone is not trust."""
-    from datetime import datetime, timezone
-    from cryptography.hazmat.primitives import hashes
-    from .fullchain import _self_signed, _verify_child
-    certificates, _ = parse_certificate_chain(chain)
-    if len(certificates) < 2 or not _self_signed(certificates[-1]) or _PEM_CERTIFICATE.sub(b"", chain).strip():
-        raise ValueError("INCOMPLETE_CHAIN")
-    fingerprints = []
-    now = datetime.now(timezone.utc)
-    for index, cert in enumerate(certificates):
-        constraints = cert.extensions.get_extension_for_class(x509.BasicConstraints).value
-        start = getattr(cert, "not_valid_before_utc", None) or cert.not_valid_before.replace(tzinfo=timezone.utc)
-        end = getattr(cert, "not_valid_after_utc", None) or cert.not_valid_after.replace(tzinfo=timezone.utc)
-        if constraints.ca != (index > 0) or not start <= now < end:
-            raise ValueError("INVALID_CERTIFICATE_ROLE_OR_TIME")
-        try:
-            usage = cert.extensions.get_extension_for_class(x509.KeyUsage).value
-        except x509.ExtensionNotFound:
-            usage = None
-        if usage and usage.key_cert_sign != constraints.ca:
-            raise ValueError("INVALID_KEY_USAGE")
-        if index:
-            if constraints.path_length is not None and index - 1 > constraints.path_length:
-                raise ValueError("INVALID_PATH_LENGTH")
-            _verify_child(certificates[index-1], cert)
-        fingerprints.append(cert.fingerprint(hashes.SHA256()).hex())
-    known = set()
-    for entry in inventory:
-        value = entry["thumbprint"].lower()
-        if not re.fullmatch("[a-f0-9]{64}", value) or value in known:
-            raise ValueError("AMBIGUOUS_INVENTORY")
-        known.add(value)
-    missing = list(dict.fromkeys(fp for fp in fingerprints[int(not leaf_required):] if fp not in known))
-    return dict(leaf=fingerprints[0], missing=missing,
-                action="REUSE" if not missing else "FULL_CHAIN" if leaf_required else "CA_ONLY_REVIEW")

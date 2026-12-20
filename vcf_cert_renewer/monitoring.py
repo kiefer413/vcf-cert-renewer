@@ -338,18 +338,6 @@ def scheduled(settings, events, environ, stop=None):
                 events.emit("VCF-1010", **fields, outcome="SKIPPED",
                             error_code="OUTSIDE_RENEWAL_WINDOW", expires=record["expires"],
                             fingerprint=record["fingerprint"])
-        if getattr(settings, "cm_scheduled", False) and not (stop is not None and stop.is_set()):
-            from .compute_sync import scheduled_sync
-            vc_record = records.get("VCENTER", {})
-            if vc_record.get("pending_operation") or vc_record.get("status") in {"FAILED", "UNRESOLVED"}:
-                sync_outcome = "VCENTER_REVIEW_REQUIRED"
-            else:
-                sync_outcome = scheduled_sync(settings, targets)
-            state["compute_manager_sync"] = {"status": sync_outcome, "last_check": now()}
-            if sync_outcome not in {"NO_CHANGE", "VERIFIED"}:
-                failures += 1
-                events.emit("VCF-3300", operation_id=operation_id, error_code=sync_outcome,
-                            component="NSX_COMPUTE_MANAGER")
         state.update(running=False, last_completion=now(), failures=failures)
         if not failures:
             state["last_successful_check"] = state["last_completion"]

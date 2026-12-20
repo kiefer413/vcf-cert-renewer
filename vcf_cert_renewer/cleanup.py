@@ -5,7 +5,6 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import re
-import subprocess
 from urllib.parse import urlsplit
 
 from cryptography import x509
@@ -93,19 +92,22 @@ def observe(settings, env):
         ident = str(UUID(adapter["id"]))
         resource = get(client,"/suite-api/api/resources/"+ident)
         states = sorted((str(x.get("resourceState")),str(x.get("resourceStatus"))) for x in resource["resourceStatusStates"])
-        config = {k:adapter.get(k) for k in ("resourceKey","collectorId","monitoringInterval","credentialInstanceId","physicalDatacenterId")}
+        config = {k:adapter.get(k) for k in ("resourceKey","collectorId","collectorGroupId","monitoringInterval","monitoringIntervalSeconds","credentialInstanceId","physicalDatacenterId","description")}
         data["configurations"][ident]=sha256(json.dumps(config,sort_keys=True).encode()).hexdigest()
         data["collection"].append(dict(id=ident,states=states))
         interval = adapter.get("monitoringInterval")
+        interval_part = adapter.get("monitoringIntervalSeconds") or 0
         heartbeat, collected = adapter.get("lastHeartbeat"), adapter.get("lastCollected")
         if (type(interval) is not int or not 1 <= interval <= 1440
+                or type(interval_part) is not int or not 0 <= interval_part < 60
                 or type(heartbeat) is not int or heartbeat <= 0
                 or (collected is not None and type(collected) is not int)):
             raise ValueError("INCOMPLETE_COLLECTION_TELEMETRY")
-        intervals.append(interval)
+        intervals.append(interval * 60 + interval_part)
         data["activity"][ident] = [heartbeat,collected]
-    data["interval_seconds"] = max(intervals)*60
+    data["interval_seconds"] = max(intervals)
     data["active_alerts"] = active_alerts(client)
+    data["validation_setting"] = standard_validation(client)
     data["observed_at"] = datetime.now(timezone.utc).isoformat()
     return rows, data
 
@@ -139,7 +141,7 @@ def plan(settings, env, observation, *, as_of=None):
     rows, data = observation
     now = as_of if as_of is not None else datetime.now(timezone.utc)
     grace = timedelta(days=int(env.get("TRUST_CLEANUP_GRACE_DAYS", "7")))
-    if not timedelta(days=7) <= grace <= timedelta(days=36500):
+    if not timedelta() <= grace <= timedelta(days=36500):
         raise ValueError("INVALID_GRACE")
     protected = set(filter(None, env.get("TRUST_PROTECTED_SHA256", "").lower().split(",")))
     if any(not HEX.fullmatch(fp) for fp in protected):
@@ -152,28 +154,10 @@ def plan(settings, env, observation, *, as_of=None):
         reason = classify(row, data["live"], info, now, grace, protected)
         if read_prior(settings, fp) or (settings.output_dir / (".trust-delete-b34-"+fp) / "state.json").exists():
             reason = "HISTORICAL_JOURNAL"
-        evidence = None
-        if expired and env.get("TRUST_CLEANUP_DIAGNOSTIC"):
-            try:
-                evidence = diagnostic(env, fp, appliance=urlsplit(settings.base_url).hostname)
-                status = evidence["classification"]
-                if status == "INCONSISTENT":
-                    reason = "DEPENDENCY_UNKNOWN"
-                elif any(ref["type"] == "ADAPTER_INSTANCE" for ref in evidence["references"]):
-                    reason = "ADAPTER_TRUST_ANCHOR"
-                elif status == "CONSUMERS":
-                    reason = "KNOWN_CONSUMER"
-                elif status == "SELF_REFERENCE" and reason == "ELIGIBLE":
-                    reason = "SELF_REFERENCE"
-            except (OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
-                if reason == "ELIGIBLE":
-                    reason = "DEPENDENCY_UNKNOWN"
-        elif reason == "ELIGIBLE":
-            reason = "DEPENDENCY_UNKNOWN"
         result.append(dict(fingerprint=fp, expires=row["not_after"], expired=expired,
                            grace_eligible=now >= datetime.fromisoformat(row["not_after"]) + grace,
                            ca=info["basic_constraints"]["ca"] if info and info["fingerprint"]==fp and info["basic_constraints"] else None,
-                           x509=info, dependency_diagnostic=evidence,
+                           x509=info, dependency_check="SERVER_FORCE_FALSE",
                            active_endpoint=fp in data["live"].values(),
                            known_dependencies=row.get("dependencies", []), trusted_objects=row.get("trusted_objects"),
                            action="DELETE_FORCE_FALSE" if reason=="ELIGIBLE" else
@@ -191,7 +175,7 @@ def stable(observation):
 def mutation_locks(output):
     from .scoped_renewal import ROLES
     with ExitStack() as stack:
-        for directory in [".sddc-install", *(".renew-"+r.lower() for r in sorted(ROLES)), ".compute-sync"]:
+        for directory in [".sddc-install", *(".renew-"+r.lower() for r in sorted(ROLES))]:
             fd = stack.enter_context(_locked_state(output, directory))
             prior = _load(fd, lambda v: None, max_bytes=LIMIT)
             if prior and prior.get("state") not in {"INSTALLED","VERIFIED","PREPARED"}:
@@ -261,11 +245,15 @@ def reconcile_pending(output, observation):
     return "VERIFIED" if verified else None
 
 
-def submit(settings, env, fp, before, fd, *, force=False, recheck=None, verification=None):
+def submit(settings, env, fp, before, fd, *, force=False, recheck=None, verification=None, approval=None):
     settings = operations_settings(settings)
     client = VcfApiClient(settings.base_url, exchange_token(settings), verify_tls=True)
     state = dict(schema=1,state="SUBMITTING",fingerprint=fp,force=force,before=before,
                  started=datetime.now(timezone.utc).isoformat())
+    if force and approval is None:
+        raise ValueError("INDIVIDUAL_APPROVAL_REQUIRED")
+    if approval is not None:
+        state["approval"] = approval
     if verification is not None:
         state["verification_baseline"] = verification
     if recheck is not None:
@@ -310,7 +298,9 @@ def run(settings, env, *, apply=False, reconcile=False):
                 _write(fd,summary)
                 return summary
     if not apply:
-        return {"state":"PLAN", "certificates":plan(settings,env,observe(settings,env))}
+        observation = observe(settings, env)
+        return {"state":"PLAN", "validation_setting":observation[1].get("validation_setting"),
+                "certificates":plan(settings,env,observation)}
     if not enabled(env,"TRUST_CLEANUP_ENABLED"):
         return {"state":"DISABLED"}
     with _locked_state(settings.output_dir,".trust-cleanup") as fd:
@@ -322,7 +312,8 @@ def run(settings, env, *, apply=False, reconcile=False):
                 result={"state":pending,"certificates":rows}
                 _write(fd,result)
                 return result
-            result={"state":"NO_ELIGIBLE_CERTIFICATE","certificates":rows}
+            result={"state":"NO_ELIGIBLE_CERTIFICATE","certificates":rows,
+                    "validation_setting":observation[1].get("validation_setting")}
             for row in rows:
                 fp=row["fingerprint"]
                 name=".trust-cleanup-attempt-"+fp
@@ -345,9 +336,12 @@ def run(settings, env, *, apply=False, reconcile=False):
                     def recheck():
                         if stable(observe(settings,env)) != before:
                             raise ValueError("PREDELETE_SNAPSHOT_CHANGED")
-                        evidence = diagnostic(env,candidate,appliance=urlsplit(settings.base_url).hostname)
-                        if evidence["classification"]!="NONE":
-                            raise ValueError("DEPENDENCY_EVIDENCE_CHANGED")
+                        fresh = observe(settings, env)
+                        fresh_plan = plan(settings, env, fresh)
+                        if (fresh[0].get(candidate) != observation[0].get(candidate)
+                                or not any(row["fingerprint"] == candidate and row["action"] == "DELETE_FORCE_FALSE"
+                                           for row in fresh_plan)):
+                            raise ValueError("PREDELETE_ELIGIBILITY_CHANGED")
                     result["state"]=submit(settings,env,candidate,before,journal,
                                            recheck=recheck,verification=telemetry(observation))
                     result["fingerprint"]=candidate
@@ -359,104 +353,103 @@ def name_for(fp):
     return ".trust-cleanup-attempt-"+fp
 
 
-def diagnostic(env, fp, *, appliance=None):
-    """Optional operator-owned read-only diagnostic, with a pinned contract."""
-    command=Path(env["TRUST_CLEANUP_DIAGNOSTIC"])
-    if not command.is_absolute():
-        raise ValueError("DIAGNOSTIC_PATH_REQUIRED")
-    response=subprocess.run([str(command),fp],check=True,capture_output=True,timeout=20,
-                            env={"PATH":"/usr/bin:/bin"})
-    if len(response.stdout)>8192:
-        raise ValueError("DIAGNOSTIC_TOO_LARGE")
-    evidence=json.loads(response.stdout)
-    if appliance is not None:
-        return validate_dependency(evidence, fp, appliance)
-    expected=dict(schema=1,product="9.1.2.0",build=25946717,fingerprint=fp,
-                  references=[{"type":"CERTIFICATE_AUTHORITY","id":fp}],adapter_count=0,other_consumers=0)
-    if any(type(evidence.get(key)) is not int for key in ("schema","build","adapter_count","other_consumers")):
-        raise ValueError("DEPENDENCY_EVIDENCE_INVALID")
-    stamp=datetime.fromisoformat(evidence.pop("observed_at"))
-    if evidence!=expected or not timedelta()<=datetime.now(timezone.utc)-stamp<=timedelta(seconds=30):
-        raise ValueError("DEPENDENCY_EVIDENCE_INVALID")
-    return evidence
+
+VALIDATION_KEY = "ENABLE_CERTIFICATE_VALIDATION_STANDARD_WAY"
 
 
-def validate_dependency(evidence, fp, appliance):
-    from .operations_dependencies import PRODUCT, BUILD, TYPES
-    from uuid import UUID
-    expected = {"schema":2,"product":PRODUCT,"build":BUILD,"appliance":appliance,"fingerprint":fp}
-    required = expected.keys() | {"references","adapters","adapter_count","other_consumers","classification","observed_at"}
-    if set(evidence)!=required or any(evidence[k]!=v or type(evidence[k]) is not type(v) for k,v in expected.items()):
-        raise ValueError("DEPENDENCY_EVIDENCE_INVALID")
-    stamp = datetime.fromisoformat(evidence["observed_at"])
-    if not timedelta() <= datetime.now(timezone.utc)-stamp <= timedelta(seconds=30):
-        raise ValueError("STALE_DEPENDENCY_EVIDENCE")
-    refs, adapters = evidence["references"], evidence["adapters"]
-    if not isinstance(refs,list) or not isinstance(adapters,list):
-        raise ValueError("INVALID_DEPENDENCY_LIST")
-    for item in refs:
-        if set(item)!={"type","id"} or item["type"] not in TYPES or not re.fullmatch(r"[ -~]{1,256}",item["id"]):
-            raise ValueError("INVALID_REFERENCE")
-    for item in adapters:
-        if (set(item)!={"id","name","fingerprints"} or str(UUID(item["id"]))!=item["id"]
-                or not isinstance(item["name"],str) or not isinstance(item["fingerprints"],list)):
-            raise ValueError("INVALID_ADAPTER")
-    other = evidence["other_consumers"]
-    if (type(evidence["adapter_count"]) is not int or evidence["adapter_count"]!=len(adapters)
-            or type(other) is not int or other<0):
-        raise ValueError("DEPENDENCY_COUNTS_INVALID")
-    associated = {item["id"] for item in adapters}
-    consistent = associated=={r["id"] for r in refs if r["type"]=="ADAPTER_INSTANCE"}
-    consistent &= len(associated)==len(adapters) and len({(r["type"],r["id"]) for r in refs})==len(refs)
-    self_ref = {"type":"CERTIFICATE_AUTHORITY","id":fp}
-    if other < sum(r["type"]!="ADAPTER_INSTANCE" and r!=self_ref for r in refs):
-        raise ValueError("DEPENDENCY_COUNTS_INVALID")
-    classification = ("INCONSISTENT" if not consistent else "CONSUMERS" if other or adapters else
-                      "SELF_REFERENCE" if refs==[self_ref] else "NONE")
-    if evidence["classification"]!=classification:
-        raise ValueError("DEPENDENCY_CLASSIFICATION_INVALID")
-    return evidence
+def standard_validation(client):
+    """Report the documented prerequisite without changing a global setting."""
+    result = get(client, "/suite-api/api/deployment/config/globalsettings/" + VALIDATION_KEY)
+    if result.get("key") != VALIDATION_KEY or result.get("values") not in (["true"], ["false"]):
+        raise ValueError("VALIDATION_SETTING_UNAVAILABLE")
+    enabled = result["values"] == ["true"]
+    return dict(key=VALIDATION_KEY, enabled=enabled,
+                impact="STANDARD_VALIDATION_ENABLED" if enabled else
+                "REPLACEMENT_REGISTRATION_MAY_REQUIRE_STANDARD_VALIDATION")
 
 
-def self_proof(env, fp, settings):
-    evidence = diagnostic(env,fp,appliance=urlsplit(settings.base_url).hostname)
-    if evidence["classification"]!="SELF_REFERENCE":
-        raise ValueError("SELF_REFERENCE_NOT_VERIFIED")
-    return {key:value for key,value in evidence.items() if key!="observed_at"}
+def referenced_plan(args, settings, env, observation):
+    """Bind supported inventory/TLS evidence to explicit administrator attestations."""
+    from .monitoring import policy
+    fp = args.fingerprint or ""
+    replacement = args.replacement_fingerprint or ""
+    endpoint = (args.replacement_endpoint or "").lower().rstrip(".")
+    objects = args.trusted_object or []
+    if (not HEX.fullmatch(fp) or not HEX.fullmatch(replacement) or fp == replacement
+            or not args.confirmed_replacement_trust or not objects
+            or len(objects) > 100 or any(not re.fullmatch(r"[A-Za-z0-9._:/ -]{1,256}", item) for item in objects)):
+        raise ValueError("REPLACEMENT_TRUST_CONFIRMATION_REQUIRED")
+    targets, _ = policy(env)
+    roles = [kind for kind, host in targets.items() if host.lower().rstrip(".") == endpoint]
+    rows, data = observation
+    if len(roles) != 1 or data["live"].get(roles[0]) != replacement:
+        raise ValueError("REPLACEMENT_ENDPOINT_MISMATCH")
+    if fp not in rows or replacement not in rows:
+        raise ValueError("CERTIFICATE_INVENTORY_MISMATCH")
+    certs = material(settings, env, {fp: rows[fp], replacement: rows[replacement]})
+    now = datetime.now(timezone.utc)
+    protected = set(filter(None, env.get("TRUST_PROTECTED_SHA256", "").lower().split(",")))
+    if any(not HEX.fullmatch(value) for value in protected):
+        raise ValueError("INVALID_PROTECTED_FINGERPRINT")
+    # The administrator reviews referenced objects. Every identity/CA/expiry gate still applies.
+    old = dict(rows[fp], dependencies=[], trusted_objects=[])
+    reason = classify(old, data["live"], certs.get(fp), now, timedelta(), protected)
+    if reason != "ELIGIBLE":
+        raise ValueError("REFERENCED_CERTIFICATE_PROTECTED")
+    current = certs.get(replacement)
+    if (current is None or endpoint not in current["dns_sans"]
+            or current["not_after"] != rows[replacement]["not_after"]
+            or datetime.fromisoformat(current["not_after"]) <= now
+            or datetime.fromisoformat(current["not_before"]) > now
+            or current["basic_constraints"] is None or current["basic_constraints"]["ca"]):
+        raise ValueError("REPLACEMENT_X509_UNVERIFIED")
+    grace_days = int(env.get("TRUST_CLEANUP_GRACE_DAYS", "7"))
+    if not 0 <= grace_days <= 36500:
+        raise ValueError("INVALID_GRACE")
+    deadline = datetime.fromisoformat(old["not_after"]) + timedelta(days=grace_days)
+    if now < deadline and args.grace_exception != fp:
+        raise ValueError("GRACE_EXCEPTION_REQUIRED")
+    if (read_only_prior(settings, fp)
+            or (settings.output_dir / (".trust-delete-b34-" + fp) / "state.json").exists()):
+        raise ValueError("HISTORICAL_JOURNAL")
+    proof = dict(fingerprint=fp, replacement_fingerprint=replacement, endpoint=endpoint,
+                 replacement_trust_confirmed=True, trusted_objects=sorted(set(objects)),
+                 grace_until=deadline.isoformat(), grace_exception=args.grace_exception,
+                 inventory=rows, baseline=stable(observation),
+                 validation_setting=data.get("validation_setting"))
+    digest = sha256(json.dumps(proof, sort_keys=True).encode()).hexdigest()
+    return proof, digest
 
 
-def self_reference(args, settings, env):
-    if not enabled(env,"TRUST_CLEANUP_SELF_REFERENCES_ENABLED") or not HEX.fullmatch(args.fingerprint or ""):
-        raise ValueError("SELF_REFERENCE_DISABLED_OR_INVALID")
-    fp=args.fingerprint
+def read_only_prior(settings, fp):
+    from .controlled import read_prior
+    return read_prior(settings, fp)
+
+
+def referenced(args, settings, env):
+    """One individually approved forced deletion. Never called by the scheduler."""
     with ExitStack() as stack:
         if args.apply:
-            stack.enter_context(_locked_state(settings.output_dir,".trust-cleanup"))
+            stack.enter_context(_locked_state(settings.output_dir, ".trust-cleanup"))
             stack.enter_context(mutation_locks(settings.output_dir))
-        observation=observe(settings,env)
-        rows=plan(settings,env,observation)
-        if not any(r["fingerprint"]==fp and r["reason"]=="SELF_REFERENCE" for r in rows):
-            raise ValueError("PROTECTED")
-        before=stable(observation)
-        proof=self_proof(env,fp,settings)
-        digest=sha256(json.dumps([settings.base_url,before,proof],sort_keys=True).encode()).hexdigest()
+        observation = observe(settings, env)
+        proof, digest = referenced_plan(args, settings, env, observation)
         if not args.apply:
-            return dict(state="REVIEW_REQUIRED",plan=digest,fingerprint=fp)
-        if args.approved_plan!=digest or args.reviewed_empty!=fp:
-            raise ValueError("APPROVAL_REQUIRED")
-        if reconcile_pending(settings.output_dir,observation) not in {None,"VERIFIED"}:
+            return dict(state="PLAN", plan=digest, approval=proof,
+                        notice="MANUAL_TRUST_CONFIRMATION_IS_NOT_COMPLETE_DEPENDENCY_DISCOVERY")
+        if not args.yes or args.approved_plan != digest:
+            raise ValueError("INDIVIDUAL_APPROVAL_REQUIRED")
+        if reconcile_pending(settings.output_dir, observation) not in (None, "VERIFIED"):
             raise ValueError("MUTATION_UNRESOLVED")
-        stack.enter_context(_locked_state(settings.output_dir,".trust-delete-"+fp))
-        from .controlled import read_prior
-        if read_prior(settings,fp):
-            raise ValueError("HISTORICAL_JOURNAL")
-        fd=stack.enter_context(_locked_state(settings.output_dir,name_for(fp)))
-        if _load(fd,validate,max_bytes=LIMIT):
+        stack.enter_context(_locked_state(settings.output_dir, ".trust-delete-" + args.fingerprint))
+        journal = stack.enter_context(_locked_state(settings.output_dir, name_for(args.fingerprint)))
+        if _load(journal, validate, max_bytes=LIMIT):
             raise ValueError("DUPLICATE_INTENT")
         def recheck():
-            if stable(observe(settings,env)) != before:
+            fresh = observe(settings, env)
+            _, fresh_digest = referenced_plan(args, settings, env, fresh)
+            if fresh_digest != digest:
                 raise ValueError("PREDELETE_SNAPSHOT_CHANGED")
-            if self_proof(env,fp,settings)!=proof:
-                raise ValueError("DEPENDENCY_EVIDENCE_CHANGED")
-        return dict(state=submit(settings,env,fp,before,fd,force=True,recheck=recheck,
-                                 verification=telemetry(observation)),fingerprint=fp)
+        state = submit(settings, env, args.fingerprint, stable(observation), journal,
+                       force=True, recheck=recheck, verification=telemetry(observation), approval=proof)
+        return dict(state=state, fingerprint=args.fingerprint)

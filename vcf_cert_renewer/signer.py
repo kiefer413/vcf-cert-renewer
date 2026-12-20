@@ -54,7 +54,7 @@ def sanitize_diagnostic(output: object, settings: Settings, *, limit: int = 2000
     secrets = [
         settings.dns_tsig_secret, settings.acme_eab_hmac, settings.acme_eab_kid,
         settings.api_token, settings.sddc_password, settings.client_secret,
-        settings.cm_username, settings.cm_password, settings.operations_api_token,
+        settings.operations_api_token,
     ]
     for secret in sorted((str(value) for value in secrets if value), key=len, reverse=True):
         for variant in {secret, quote(secret, safe=""), quote(secret, safe="/" )}:
